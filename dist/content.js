@@ -11781,6 +11781,14 @@ class AnnotationStore {
         this.save();
         this.notify();
     }
+    update(annotation) {
+        const index = this.annotations.findIndex((a) => a.id === annotation.id);
+        if (index !== -1) {
+            this.annotations[index] = annotation;
+            this.save();
+            this.notify();
+        }
+    }
     remove(id) {
         this.annotations = this.annotations.filter((a) => a.id !== id);
         this.save();
@@ -11823,6 +11831,9 @@ class CanvasManager {
         this.annotations = [];
         this.activeTool = "select";
         this.activeColor = "#ef4444";
+        this.activeFillColor = "#ef444433";
+        this.activeStrokeColor = "#ef4444";
+        this.activeStrokeStyle = "solid";
         // Drawing state
         this.isDrawing = false;
         this.startX = 0;
@@ -11831,7 +11842,12 @@ class CanvasManager {
         // Preview (ghost while drawing)
         this.previewX = 0;
         this.previewY = 0;
+        // Selection and resize
+        this.selectedAnnotation = null;
+        this.resizeHandle = null;
+        this.isResizing = false;
         this.onDrawComplete = null;
+        this.onAnnotationUpdate = null;
         this.canvas = canvas;
         this.ctx = canvas.getContext("2d");
         this.resize();
@@ -11846,22 +11862,31 @@ class CanvasManager {
         this.activeTool = tool;
         const drawingTools = ["rect", "circle", "arrow", "freehand"];
         const isDrawing = drawingTools.includes(tool);
-        // Only intercept pointer events for drawing tools.
+        const isSelect = tool === "select";
+        // Intercept pointer events for drawing tools and select tool.
         // Inspect/measure/colorpicker need pointer-events:none so that
         // document.elementFromPoint() returns actual page elements, not the canvas.
-        this.canvas.style.pointerEvents = isDrawing ? "all" : "none";
-        this.canvas.style.cursor = isDrawing ? "crosshair" : "";
+        this.canvas.style.pointerEvents = (isDrawing || isSelect) ? "all" : "none";
+        this.canvas.style.cursor = isDrawing ? "crosshair" : isSelect ? "default" : "";
         // Drive cursor via body for non-drawing tools
         const cursors = {
             inspect: "cell",
             colorpicker: "none",
             measure: "crosshair",
-            select: "default",
         };
         document.body.style.cursor = cursors[tool] ?? "";
     }
     setColor(color) {
         this.activeColor = color;
+    }
+    setFillColor(color) {
+        this.activeFillColor = color;
+    }
+    setStrokeColor(color) {
+        this.activeStrokeColor = color;
+    }
+    setStrokeStyle(style) {
+        this.activeStrokeStyle = style;
     }
     setAnnotations(annotations) {
         this.annotations = annotations;
@@ -11870,7 +11895,39 @@ class CanvasManager {
     onComplete(cb) {
         this.onDrawComplete = cb;
     }
+    onUpdate(cb) {
+        this.onAnnotationUpdate = cb;
+    }
     handleMouseDown(e) {
+        const mx = e.clientX;
+        const my = e.clientY;
+        // Select mode: check for annotation selection or resize handles
+        if (this.activeTool === "select") {
+            // Check resize handles first
+            if (this.selectedAnnotation) {
+                const handle = this.getResizeHandle(mx, my, this.selectedAnnotation);
+                if (handle) {
+                    this.resizeHandle = handle;
+                    this.isResizing = true;
+                    this.startX = mx;
+                    this.startY = my;
+                    return;
+                }
+            }
+            // Check for annotation selection
+            const clicked = this.getAnnotationAtPoint(mx, my);
+            if (clicked) {
+                this.selectedAnnotation = clicked;
+                this.redraw();
+                return;
+            }
+            else {
+                this.selectedAnnotation = null;
+                this.redraw();
+                return;
+            }
+        }
+        // Drawing tools
         if (!["rect", "circle", "arrow", "freehand"].includes(this.activeTool))
             return;
         this.isDrawing = true;
@@ -11881,17 +11938,44 @@ class CanvasManager {
         }
     }
     handleMouseMove(e) {
+        const mx = e.clientX;
+        const my = e.clientY;
+        // Handle resizing
+        if (this.isResizing && this.selectedAnnotation && this.resizeHandle) {
+            this.performResize(mx, my);
+            this.redraw();
+            return;
+        }
+        // Update cursor for resize handles
+        if (this.activeTool === "select" && this.selectedAnnotation) {
+            const handle = this.getResizeHandle(mx, my, this.selectedAnnotation);
+            if (handle) {
+                this.canvas.style.cursor = this.getResizeCursor(handle);
+            }
+            else {
+                this.canvas.style.cursor = "default";
+            }
+        }
         if (!this.isDrawing)
             return;
-        this.previewX = e.clientX;
-        this.previewY = e.clientY;
+        this.previewX = mx;
+        this.previewY = my;
         if (this.activeTool === "freehand") {
-            this.freehandPoints.push({ x: e.clientX, y: e.clientY });
+            this.freehandPoints.push({ x: mx, y: my });
         }
         this.redraw();
         this.drawPreview();
     }
     handleMouseUp(e) {
+        // Handle resize end
+        if (this.isResizing) {
+            this.isResizing = false;
+            this.resizeHandle = null;
+            if (this.selectedAnnotation && this.onAnnotationUpdate) {
+                this.onAnnotationUpdate(this.selectedAnnotation);
+            }
+            return;
+        }
         if (!this.isDrawing)
             return;
         this.isDrawing = false;
@@ -11906,7 +11990,14 @@ class CanvasManager {
                 const h = Math.abs(endY - this.startY);
                 if (w < 4 || h < 4)
                     break;
-                partial = { tool: "rect", x, y, width: w, height: h, color: this.activeColor };
+                partial = {
+                    tool: "rect",
+                    x, y, width: w, height: h,
+                    color: this.activeColor,
+                    fillColor: this.activeFillColor,
+                    strokeColor: this.activeStrokeColor,
+                    strokeStyle: this.activeStrokeStyle
+                };
                 break;
             }
             case "circle": {
@@ -11916,20 +12007,39 @@ class CanvasManager {
                 const h = Math.abs(endY - this.startY);
                 if (w < 4 || h < 4)
                     break;
-                partial = { tool: "circle", x, y, width: w, height: h, color: this.activeColor };
+                partial = {
+                    tool: "circle",
+                    x, y, width: w, height: h,
+                    color: this.activeColor,
+                    fillColor: this.activeFillColor,
+                    strokeColor: this.activeStrokeColor,
+                    strokeStyle: this.activeStrokeStyle
+                };
                 break;
             }
             case "arrow": {
                 const dist = Math.hypot(endX - this.startX, endY - this.startY);
                 if (dist < 8)
                     break;
-                partial = { tool: "arrow", x1: this.startX, y1: this.startY, x2: endX, y2: endY, color: this.activeColor };
+                partial = {
+                    tool: "arrow",
+                    x1: this.startX, y1: this.startY, x2: endX, y2: endY,
+                    color: this.activeColor,
+                    strokeColor: this.activeStrokeColor,
+                    strokeStyle: this.activeStrokeStyle
+                };
                 break;
             }
             case "freehand": {
                 if (this.freehandPoints.length < 3)
                     break;
-                partial = { tool: "freehand", points: [...this.freehandPoints], color: this.activeColor };
+                partial = {
+                    tool: "freehand",
+                    points: [...this.freehandPoints],
+                    color: this.activeColor,
+                    strokeColor: this.activeStrokeColor,
+                    strokeStyle: this.activeStrokeStyle
+                };
                 break;
             }
         }
@@ -11940,15 +12050,33 @@ class CanvasManager {
     drawPreview() {
         const { ctx, startX, startY, previewX, previewY } = this;
         ctx.save();
-        ctx.strokeStyle = this.activeColor;
+        ctx.strokeStyle = this.activeStrokeColor;
         ctx.lineWidth = 2.5;
-        ctx.setLineDash([6, 4]);
+        // Set stroke style for preview
+        switch (this.activeStrokeStyle) {
+            case "dashed":
+                ctx.setLineDash([8, 4]);
+                break;
+            case "dotted":
+                ctx.setLineDash([2, 4]);
+                break;
+            default:
+                ctx.setLineDash([6, 4]); // Animated preview dash for solid
+        }
         ctx.globalAlpha = 0.85;
         switch (this.activeTool) {
             case "rect": {
                 const x = Math.min(startX, previewX);
                 const y = Math.min(startY, previewY);
-                ctx.strokeRect(x, y, Math.abs(previewX - startX), Math.abs(previewY - startY));
+                const w = Math.abs(previewX - startX);
+                const h = Math.abs(previewY - startY);
+                // Fill preview
+                if (this.activeFillColor !== "transparent") {
+                    ctx.fillStyle = this.activeFillColor;
+                    ctx.fillRect(x, y, w, h);
+                }
+                // Stroke preview
+                ctx.strokeRect(x, y, w, h);
                 break;
             }
             case "circle": {
@@ -11956,6 +12084,12 @@ class CanvasManager {
                 const cy = (startY + previewY) / 2;
                 ctx.beginPath();
                 ctx.ellipse(cx, cy, Math.abs(previewX - startX) / 2, Math.abs(previewY - startY) / 2, 0, 0, Math.PI * 2);
+                // Fill preview
+                if (this.activeFillColor !== "transparent") {
+                    ctx.fillStyle = this.activeFillColor;
+                    ctx.fill();
+                }
+                // Stroke preview
                 ctx.stroke();
                 break;
             }
@@ -11966,7 +12100,7 @@ class CanvasManager {
             case "freehand": {
                 if (this.freehandPoints.length < 2)
                     break;
-                ctx.setLineDash([]);
+                ctx.setLineDash(this.activeStrokeStyle === "dashed" ? [8, 4] : this.activeStrokeStyle === "dotted" ? [2, 4] : []);
                 ctx.beginPath();
                 ctx.moveTo(this.freehandPoints[0].x, this.freehandPoints[0].y);
                 for (let i = 1; i < this.freehandPoints.length; i++) {
@@ -11978,25 +12112,36 @@ class CanvasManager {
         }
         ctx.restore();
     }
-    redraw() {
-        const { ctx, canvas } = this;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        for (const ann of this.annotations) {
-            this.drawAnnotation(ann);
-        }
-    }
     drawAnnotation(ann) {
         const { ctx } = this;
         ctx.save();
-        ctx.strokeStyle = ann.color;
+        // Use new properties if available, fallback to old color property
+        const strokeColor = ann.strokeColor || ann.color;
+        const fillColor = ann.fillColor !== undefined ? ann.fillColor : ann.color + "22";
+        const strokeStyle = ann.strokeStyle || "solid";
+        ctx.strokeStyle = strokeColor;
         ctx.lineWidth = 2.5;
-        ctx.setLineDash([]);
+        // Set stroke style
+        switch (strokeStyle) {
+            case "dashed":
+                ctx.setLineDash([8, 4]);
+                break;
+            case "dotted":
+                ctx.setLineDash([2, 4]);
+                break;
+            default:
+                ctx.setLineDash([]);
+        }
         ctx.globalAlpha = 0.9;
         switch (ann.tool) {
             case "rect":
                 if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
-                    ctx.fillStyle = ann.color + "22";
-                    ctx.fillRect(ann.x, ann.y, ann.width, ann.height);
+                    // Fill
+                    if (fillColor !== "transparent") {
+                        ctx.fillStyle = fillColor;
+                        ctx.fillRect(ann.x, ann.y, ann.width, ann.height);
+                    }
+                    // Stroke
                     ctx.strokeRect(ann.x, ann.y, ann.width, ann.height);
                     this.drawLabel(ann, ann.x, ann.y - 6);
                 }
@@ -12005,10 +12150,14 @@ class CanvasManager {
                 if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
                     const cx = ann.x + ann.width / 2;
                     const cy = ann.y + ann.height / 2;
-                    ctx.fillStyle = ann.color + "22";
                     ctx.beginPath();
                     ctx.ellipse(cx, cy, ann.width / 2, ann.height / 2, 0, 0, Math.PI * 2);
-                    ctx.fill();
+                    // Fill
+                    if (fillColor !== "transparent") {
+                        ctx.fillStyle = fillColor;
+                        ctx.fill();
+                    }
+                    // Stroke
                     ctx.stroke();
                     this.drawLabel(ann, ann.x, ann.y - 6);
                 }
@@ -12051,6 +12200,8 @@ class CanvasManager {
     drawLabel(ann, x, y) {
         if (!ann.comment && !ann.type)
             return;
+        if (!ann.type)
+            return; // No label for draw-only annotations
         const { ctx } = this;
         const typeColors = { bug: "#ef4444", improvement: "#22c55e", question: "#eab308" };
         const color = typeColors[ann.type] ?? "#63b3ff";
@@ -12085,18 +12236,270 @@ class CanvasManager {
         const ann = this.annotations.find((a) => a.id === id);
         if (!ann)
             return;
-        const { ctx } = this;
-        ctx.save();
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 3;
-        ctx.setLineDash([5, 3]);
+        this.selectedAnnotation = ann;
+        this.drawSelectionAndHandles();
+    }
+    getAnnotationAtPoint(x, y) {
+        // Check in reverse order (top annotations first)
+        for (let i = this.annotations.length - 1; i >= 0; i--) {
+            const ann = this.annotations[i];
+            if (this.isPointInAnnotation(x, y, ann)) {
+                return ann;
+            }
+        }
+        return null;
+    }
+    isPointInAnnotation(x, y, ann) {
         switch (ann.tool) {
             case "rect":
-                if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height)
-                    ctx.strokeRect(ann.x - 3, ann.y - 3, ann.width + 6, ann.height + 6);
+                if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
+                    return x >= ann.x && x <= ann.x + ann.width && y >= ann.y && y <= ann.y + ann.height;
+                }
+                break;
+            case "circle":
+                if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
+                    const cx = ann.x + ann.width / 2;
+                    const cy = ann.y + ann.height / 2;
+                    const rx = ann.width / 2;
+                    const ry = ann.height / 2;
+                    return ((x - cx) ** 2) / (rx ** 2) + ((y - cy) ** 2) / (ry ** 2) <= 1;
+                }
+                break;
+            case "arrow":
+                if (ann.x1 !== undefined && ann.y1 !== undefined && ann.x2 !== undefined && ann.y2 !== undefined) {
+                    const dist = this.distanceToLineSegment(x, y, ann.x1, ann.y1, ann.x2, ann.y2);
+                    return dist < 10;
+                }
+                break;
+            case "freehand":
+                if (ann.points && ann.points.length > 1) {
+                    for (let i = 0; i < ann.points.length - 1; i++) {
+                        const dist = this.distanceToLineSegment(x, y, ann.points[i].x, ann.points[i].y, ann.points[i + 1].x, ann.points[i + 1].y);
+                        if (dist < 10)
+                            return true;
+                    }
+                }
                 break;
         }
+        return false;
+    }
+    distanceToLineSegment(px, py, x1, y1, x2, y2) {
+        const A = px - x1;
+        const B = py - y1;
+        const C = x2 - x1;
+        const D = y2 - y1;
+        const dot = A * C + B * D;
+        const lenSq = C * C + D * D;
+        let param = -1;
+        if (lenSq !== 0)
+            param = dot / lenSq;
+        let xx, yy;
+        if (param < 0) {
+            xx = x1;
+            yy = y1;
+        }
+        else if (param > 1) {
+            xx = x2;
+            yy = y2;
+        }
+        else {
+            xx = x1 + param * C;
+            yy = y1 + param * D;
+        }
+        const dx = px - xx;
+        const dy = py - yy;
+        return Math.sqrt(dx * dx + dy * dy);
+    }
+    getResizeHandle(x, y, ann) {
+        const handleSize = 8;
+        if (ann.tool === "rect" || ann.tool === "circle") {
+            if (ann.x === undefined || ann.y === undefined || !ann.width || !ann.height)
+                return null;
+            const x1 = ann.x;
+            const y1 = ann.y;
+            const x2 = ann.x + ann.width;
+            const y2 = ann.y + ann.height;
+            const cx = ann.x + ann.width / 2;
+            const cy = ann.y + ann.height / 2;
+            // Corner handles
+            if (Math.abs(x - x1) < handleSize && Math.abs(y - y1) < handleSize)
+                return "nw";
+            if (Math.abs(x - x2) < handleSize && Math.abs(y - y1) < handleSize)
+                return "ne";
+            if (Math.abs(x - x1) < handleSize && Math.abs(y - y2) < handleSize)
+                return "sw";
+            if (Math.abs(x - x2) < handleSize && Math.abs(y - y2) < handleSize)
+                return "se";
+            // Edge handles
+            if (Math.abs(x - cx) < handleSize && Math.abs(y - y1) < handleSize)
+                return "n";
+            if (Math.abs(x - cx) < handleSize && Math.abs(y - y2) < handleSize)
+                return "s";
+            if (Math.abs(x - x1) < handleSize && Math.abs(y - cy) < handleSize)
+                return "w";
+            if (Math.abs(x - x2) < handleSize && Math.abs(y - cy) < handleSize)
+                return "e";
+        }
+        else if (ann.tool === "arrow") {
+            if (ann.x1 === undefined || ann.y1 === undefined || ann.x2 === undefined || ann.y2 === undefined)
+                return null;
+            if (Math.abs(x - ann.x1) < handleSize && Math.abs(y - ann.y1) < handleSize)
+                return "start";
+            if (Math.abs(x - ann.x2) < handleSize && Math.abs(y - ann.y2) < handleSize)
+                return "end";
+        }
+        return null;
+    }
+    getResizeCursor(handle) {
+        const cursors = {
+            nw: "nw-resize", ne: "ne-resize", sw: "sw-resize", se: "se-resize",
+            n: "n-resize", s: "s-resize", w: "w-resize", e: "e-resize",
+            start: "move", end: "move"
+        };
+        return cursors[handle] || "default";
+    }
+    performResize(mx, my) {
+        if (!this.selectedAnnotation || !this.resizeHandle)
+            return;
+        const ann = this.selectedAnnotation;
+        const dx = mx - this.startX;
+        const dy = my - this.startY;
+        if (ann.tool === "rect" || ann.tool === "circle") {
+            if (ann.x === undefined || ann.y === undefined || !ann.width || !ann.height)
+                return;
+            const origX = ann.x;
+            const origY = ann.y;
+            const origW = ann.width;
+            const origH = ann.height;
+            switch (this.resizeHandle) {
+                case "nw":
+                    ann.x = origX + dx;
+                    ann.y = origY + dy;
+                    ann.width = origW - dx;
+                    ann.height = origH - dy;
+                    break;
+                case "ne":
+                    ann.y = origY + dy;
+                    ann.width = origW + dx;
+                    ann.height = origH - dy;
+                    break;
+                case "sw":
+                    ann.x = origX + dx;
+                    ann.width = origW - dx;
+                    ann.height = origH + dy;
+                    break;
+                case "se":
+                    ann.width = origW + dx;
+                    ann.height = origH + dy;
+                    break;
+                case "n":
+                    ann.y = origY + dy;
+                    ann.height = origH - dy;
+                    break;
+                case "s":
+                    ann.height = origH + dy;
+                    break;
+                case "w":
+                    ann.x = origX + dx;
+                    ann.width = origW - dx;
+                    break;
+                case "e":
+                    ann.width = origW + dx;
+                    break;
+            }
+            // Prevent negative dimensions
+            if (ann.width < 10) {
+                ann.width = 10;
+                if (this.resizeHandle.includes("w"))
+                    ann.x = origX + origW - 10;
+            }
+            if (ann.height < 10) {
+                ann.height = 10;
+                if (this.resizeHandle.includes("n"))
+                    ann.y = origY + origH - 10;
+            }
+            this.startX = mx;
+            this.startY = my;
+        }
+        else if (ann.tool === "arrow") {
+            if (this.resizeHandle === "start" && ann.x1 !== undefined && ann.y1 !== undefined) {
+                ann.x1 += dx;
+                ann.y1 += dy;
+                this.startX = mx;
+                this.startY = my;
+            }
+            else if (this.resizeHandle === "end" && ann.x2 !== undefined && ann.y2 !== undefined) {
+                ann.x2 += dx;
+                ann.y2 += dy;
+                this.startX = mx;
+                this.startY = my;
+            }
+        }
+    }
+    drawSelectionAndHandles() {
+        if (!this.selectedAnnotation)
+            return;
+        const ann = this.selectedAnnotation;
+        const { ctx } = this;
+        ctx.save();
+        // Draw selection outline
+        ctx.strokeStyle = "#63b3ff";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 4]);
+        if (ann.tool === "rect" && ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
+            ctx.strokeRect(ann.x - 2, ann.y - 2, ann.width + 4, ann.height + 4);
+            this.drawRectHandles(ann.x, ann.y, ann.width, ann.height);
+        }
+        else if (ann.tool === "circle" && ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
+            const cx = ann.x + ann.width / 2;
+            const cy = ann.y + ann.height / 2;
+            ctx.beginPath();
+            ctx.ellipse(cx, cy, ann.width / 2 + 2, ann.height / 2 + 2, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            this.drawRectHandles(ann.x, ann.y, ann.width, ann.height);
+        }
+        else if (ann.tool === "arrow" && ann.x1 !== undefined && ann.y1 !== undefined && ann.x2 !== undefined && ann.y2 !== undefined) {
+            this.drawHandle(ann.x1, ann.y1);
+            this.drawHandle(ann.x2, ann.y2);
+        }
         ctx.restore();
+    }
+    drawRectHandles(x, y, w, h) {
+        const x1 = x;
+        const y1 = y;
+        const x2 = x + w;
+        const y2 = y + h;
+        const cx = x + w / 2;
+        const cy = y + h / 2;
+        // Corners
+        this.drawHandle(x1, y1);
+        this.drawHandle(x2, y1);
+        this.drawHandle(x1, y2);
+        this.drawHandle(x2, y2);
+        // Edges
+        this.drawHandle(cx, y1);
+        this.drawHandle(cx, y2);
+        this.drawHandle(x1, cy);
+        this.drawHandle(x2, cy);
+    }
+    drawHandle(x, y) {
+        const { ctx } = this;
+        const size = 6;
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#63b3ff";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([]);
+        ctx.fillRect(x - size / 2, y - size / 2, size, size);
+        ctx.strokeRect(x - size / 2, y - size / 2, size, size);
+    }
+    redraw() {
+        const { ctx, canvas } = this;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        for (const ann of this.annotations) {
+            this.drawAnnotation(ann);
+        }
+        // Draw selection and handles
+        this.drawSelectionAndHandles();
     }
 }
 exports.CanvasManager = CanvasManager;
@@ -12122,6 +12525,9 @@ class ColorPicker {
             const mx = e.clientX;
             const my = e.clientY;
             this.magnifier.style.display = "block";
+            // Position custom cursor
+            this.cursor.style.left = (mx - 10) + "px";
+            this.cursor.style.top = (my - 10) + "px";
             // Position magnifier
             let lx = mx + 20;
             let ly = my + 20;
@@ -12141,17 +12547,36 @@ class ColorPicker {
                 const mctx = this.magCanvas.getContext("2d");
                 mctx.clearRect(0, 0, this.magCanvas.width, this.magCanvas.height);
                 mctx.drawImage(this.screenshotCanvas, sx, sy, sw, sh, 0, 0, this.magCanvas.width, this.magCanvas.height);
-                // Crosshair
-                mctx.strokeStyle = "rgba(255,255,255,0.8)";
-                mctx.lineWidth = 1;
+                // Crosshair with contrasting outline for visibility
                 const cx = this.magCanvas.width / 2;
                 const cy = this.magCanvas.height / 2;
+                // Draw black outline first
+                mctx.strokeStyle = "rgba(0,0,0,0.8)";
+                mctx.lineWidth = 3;
                 mctx.beginPath();
                 mctx.moveTo(cx, 0);
                 mctx.lineTo(cx, this.magCanvas.height);
                 mctx.moveTo(0, cy);
                 mctx.lineTo(this.magCanvas.width, cy);
                 mctx.stroke();
+                // Draw white crosshair on top
+                mctx.strokeStyle = "rgba(255,255,255,0.9)";
+                mctx.lineWidth = 1;
+                mctx.beginPath();
+                mctx.moveTo(cx, 0);
+                mctx.lineTo(cx, this.magCanvas.height);
+                mctx.moveTo(0, cy);
+                mctx.lineTo(this.magCanvas.width, cy);
+                mctx.stroke();
+                // Center pixel indicator - black outline
+                const centerSize = 8;
+                mctx.strokeStyle = "rgba(0,0,0,0.9)";
+                mctx.lineWidth = 3;
+                mctx.strokeRect(cx - centerSize / 2, cy - centerSize / 2, centerSize, centerSize);
+                // Center pixel indicator - white border
+                mctx.strokeStyle = "rgba(255,255,255,0.9)";
+                mctx.lineWidth = 1.5;
+                mctx.strokeRect(cx - centerSize / 2, cy - centerSize / 2, centerSize, centerSize);
                 // Get pixel color
                 const pixel = this.screenshotCtx.getImageData(mx, my, 1, 1).data;
                 const color = this.parseColor(pixel[0], pixel[1], pixel[2]);
@@ -12207,6 +12632,11 @@ class ColorPicker {
         this.magnifier.appendChild(this.magCanvas);
         this.magnifier.appendChild(this.colorInfo);
         document.body.appendChild(this.magnifier);
+        // Custom cursor element
+        this.cursor = document.createElement("div");
+        this.cursor.id = "qa-color-cursor";
+        this.cursor.style.display = "none";
+        document.body.appendChild(this.cursor);
     }
     enable(cb) {
         this.active = true;
@@ -12215,6 +12645,7 @@ class ColorPicker {
         this.captureScreen();
         document.addEventListener("mousemove", this.onMove);
         document.addEventListener("click", this.onClick, true);
+        this.cursor.style.display = "block";
     }
     disable() {
         this.active = false;
@@ -12222,6 +12653,7 @@ class ColorPicker {
         document.removeEventListener("mousemove", this.onMove);
         document.removeEventListener("click", this.onClick, true);
         this.magnifier.style.display = "none";
+        this.cursor.style.display = "none";
     }
     captureScreen() {
         chrome.runtime.sendMessage({ type: "CAPTURE_SCREENSHOT" }, (response) => {
@@ -12266,6 +12698,7 @@ class ColorPicker {
     destroy() {
         this.disable();
         this.magnifier.remove();
+        this.cursor.remove();
     }
 }
 exports.ColorPicker = ColorPicker;
@@ -12819,10 +13252,67 @@ exports.INJECTED_STYLES = `
   user-select: none;
   min-width: 48px;
   cursor: move;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+#qa-toolbar::-webkit-scrollbar {
+  width: 4px;
+}
+
+#qa-toolbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#qa-toolbar::-webkit-scrollbar-thumb {
+  background: rgba(255,255,255,0.2);
+  border-radius: 2px;
+}
+
+#qa-toolbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(255,255,255,0.3);
+}
+
+#qa-toolbar.horizontal {
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  flex-direction: row;
+  padding: 6px 10px;
+  max-height: none;
+  max-width: calc(100vw - 32px);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+#qa-toolbar.horizontal::-webkit-scrollbar {
+  height: 4px;
+  width: auto;
 }
 
 #qa-toolbar.qa-hidden {
   display: none;
+}
+
+.qa-drag-handle {
+  text-align: center;
+  color: #4b5563;
+  font-size: 10px;
+  letter-spacing: 2px;
+  cursor: move;
+  padding: 2px 0 6px;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-drag-handle {
+  padding: 0 6px 0 2px;
+  writing-mode: horizontal-tb;
+}
+
+.qa-layout-toggle {
+  flex-shrink: 0;
 }
 
 .qa-toolbar-section {
@@ -12831,9 +13321,20 @@ exports.INJECTED_STYLES = `
   gap: 2px;
 }
 
+#qa-toolbar.horizontal .qa-toolbar-section {
+  flex-direction: row;
+}
+
 .qa-toolbar-divider {
   height: 1px;
   background: rgba(255,255,255,0.08);
+  margin: 4px 4px;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-toolbar-divider {
+  width: 1px;
+  height: auto;
   margin: 4px 4px;
 }
 
@@ -12851,6 +13352,14 @@ exports.INJECTED_STYLES = `
   font-size: 16px;
   transition: background 0.15s, color 0.15s, border-color 0.15s;
   position: relative;
+  padding: 0;
+}
+
+.qa-tool-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .qa-tool-btn:hover {
@@ -12894,6 +13403,108 @@ exports.INJECTED_STYLES = `
   cursor: pointer;
   margin: 2px auto;
   display: block;
+}
+
+.qa-small-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid rgba(255,255,255,0.25);
+  margin: 0;
+  display: inline-block;
+}
+
+.qa-style-section {
+  padding: 8px 4px;
+  background: rgba(0,0,0,0.2);
+  border-radius: 8px;
+  margin: 4px 0;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-style-section {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 12px;
+  margin: 0;
+}
+
+.qa-style-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#qa-toolbar.horizontal .qa-style-group {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.qa-style-label {
+  font-size: 9px;
+  color: #9ca3af;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 4px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-style-label {
+  margin-bottom: 0;
+}
+
+.qa-style-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  justify-content: center;
+  margin-bottom: 8px;
+  padding: 0 2px;
+}
+
+#qa-toolbar.horizontal .qa-style-swatches {
+  margin-bottom: 0;
+  flex-wrap: nowrap;
+}
+
+.qa-stroke-style-buttons {
+  display: flex;
+  gap: 2px;
+  justify-content: center;
+}
+
+#qa-toolbar.horizontal .qa-stroke-style-buttons {
+  flex-wrap: nowrap;
+}
+
+.qa-stroke-style-btn {
+  flex: 1;
+  padding: 4px 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: rgba(255,255,255,0.05);
+  color: #9ca3af;
+  font-size: 16px;
+  cursor: pointer;
+  transition: all 0.15s;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.qa-stroke-style-btn:hover {
+  background: rgba(255,255,255,0.1);
+  color: #f9fafb;
+}
+
+.qa-stroke-style-btn.active {
+  background: rgba(99,179,255,0.25);
+  border-color: rgba(99,179,255,0.5);
+  color: #63b3ff;
 }
 
 /* ── Canvas overlay ───────────────────────────── */
@@ -12950,14 +13561,15 @@ exports.INJECTED_STYLES = `
 }
 
 .qa-type-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 6px;
   margin-bottom: 10px;
 }
 
 .qa-type-btn {
   flex: 1;
-  padding: 5px 0;
+  padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid rgba(255,255,255,0.1);
   background: rgba(255,255,255,0.05);
@@ -12966,11 +13578,21 @@ exports.INJECTED_STYLES = `
   cursor: pointer;
   transition: all 0.15s;
   font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.qa-type-btn svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
 }
 .qa-type-btn:hover { background: rgba(255,255,255,0.1); color: #f9fafb; }
 .qa-type-btn.active-bug    { background: rgba(239,68,68,0.25); border-color: #ef4444; color: #fca5a5; }
 .qa-type-btn.active-improvement { background: rgba(34,197,94,0.2); border-color: #22c55e; color: #86efac; }
 .qa-type-btn.active-question    { background: rgba(234,179,8,0.2); border-color: #eab308; color: #fde047; }
+.qa-type-btn.active-none    { background: rgba(99,179,255,0.2); border-color: #63b3ff; color: #93c5fd; }
 
 .qa-dialog-textarea {
   width: 100%;
@@ -13084,6 +13706,32 @@ exports.INJECTED_STYLES = `
   font-size: 10px;
   color: #f9fafb;
   line-height: 1.6;
+}
+
+/* ── Color picker cursor ─────────────────────────── */
+#qa-color-cursor {
+  position: fixed;
+  z-index: 2147483644;
+  width: 20px;
+  height: 20px;
+  pointer-events: none;
+  border: 2px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0,0,0,0.8), 0 0 8px rgba(0,0,0,0.4);
+}
+
+#qa-color-cursor::before {
+  content: '';
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  background: white;
+  border: 1px solid black;
+  border-radius: 50%;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 2px rgba(0,0,0,0.6);
 }
 
 /* ── Measure tooltip ──────────────────────────── */
@@ -13264,7 +13912,15 @@ exports.INJECTED_STYLES = `
   padding: 40px 20px;
   color: #4b5563;
 }
-.qa-empty-state .qa-empty-icon { font-size: 32px; margin-bottom: 10px; }
+.qa-empty-state .qa-empty-icon {
+  margin-bottom: 12px;
+  display: flex;
+  justify-content: center;
+  opacity: 0.4;
+}
+.qa-empty-state .qa-empty-icon svg {
+  display: block;
+}
 .qa-empty-state p { font-size: 12px; line-height: 1.6; }
 
 /* ── Inspect highlight ─────────────────────────── */
@@ -13601,6 +14257,24 @@ if (!window.__qaToolInjected) {
     initQATool();
 }
 function initQATool() {
+    // ── SVG Icons ───────────────────────────────────────────────────────────────
+    const icons = {
+        select: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 2L14 8L8 9L6 14L2 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+        rect: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="3" y="4" width="10" height="8" stroke="currentColor" stroke-width="1.5" rx="1"/></svg>',
+        circle: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5" stroke="currentColor" stroke-width="1.5"/></svg>',
+        arrow: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 13L13 3M13 3H7M13 3V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        freehand: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 14C3 10 4 8 6 6C7 5 9 3 11 2M11 2L8 3M11 2L12 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        inspect: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4" stroke="currentColor" stroke-width="1.5"/><path d="M10 10L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+        colorpicker: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 14C11.314 14 14 11.314 14 8C14 4.686 11.314 2 8 2C4.686 2 2 4.686 2 8C2 9 2.5 10 3 10.5L5 12.5C5.5 13 6.5 14 8 14Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="6" r="1.5" fill="currentColor"/></svg>',
+        measure: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 13L13 3M5 13L5 11M7 13L7 10M9 13L9 10M11 13L11 11M3 11L5 11M3 9L6 9M3 7L6 7M3 5L5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+        panel: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M2 6H14" stroke="currentColor" stroke-width="1.5"/></svg>',
+        eye: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1 8C1 8 3.5 3 8 3C12.5 3 15 8 15 8C15 8 12.5 13 8 13C3.5 13 1 8 1 8Z" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.5"/></svg>',
+        trash: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 4H13M5 4V3C5 2.448 5.448 2 6 2H10C10.552 2 11 2.448 11 3V4M12 4V13C12 13.552 11.552 14 11 14H5C4.448 14 4 13.552 4 13V4H12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        layoutVertical: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="3" y="2" width="10" height="12" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M3 5H13M3 8H13M3 11H13" stroke="currentColor" stroke-width="1.5"/></svg>',
+        layoutHorizontal: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5 3V13M8 3V13M11 3V13" stroke="currentColor" stroke-width="1.5"/></svg>',
+        note: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 2H10L13 5V13C13 13.552 12.552 14 12 14H3C2.448 14 2 13.552 2 13V3C2 2.448 2.448 2 3 2Z" stroke="currentColor" stroke-width="1.5"/><path d="M10 2V5H13" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M5 7H10M5 9H10M5 11H8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+        lightning: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M9 2L3 9H8L7 14L13 7H8L9 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>'
+    };
     // ── Inject styles ───────────────────────────────────────────────────────────
     const styleEl = document.createElement("style");
     styleEl.textContent = styles_1.INJECTED_STYLES;
@@ -13625,30 +14299,47 @@ function initQATool() {
     // ── State ───────────────────────────────────────────────────────────────────
     let activeTool = "select";
     let activeColor = "#ef4444";
+    let activeFillColor = "#ef444433"; // Semi-transparent red
+    let activeStrokeColor = "#ef4444";
+    let activeStrokeStyle = "solid";
     let pendingAnnotation = null;
     let enabled = true;
+    let toolbarLayout = localStorage.getItem("qa-toolbar-layout") || "vertical";
+    let quickDrawMode = localStorage.getItem("qa-quick-draw") !== "false"; // Default true
     // ── Toolbar ─────────────────────────────────────────────────────────────────
     const toolbar = document.createElement("div");
     toolbar.id = "qa-toolbar";
     root.appendChild(toolbar);
     const TOOLS = [
-        { id: "select", icon: "↖", label: "Select", shortcut: "S" },
-        { id: "rect", icon: "⬜", label: "Rectangle", shortcut: "R" },
-        { id: "circle", icon: "⭕", label: "Circle", shortcut: "O" },
-        { id: "arrow", icon: "↗️", label: "Arrow", shortcut: "A" },
-        { id: "freehand", icon: "✏️", label: "Freehand", shortcut: "F" },
-        { id: "inspect", icon: "🔍", label: "Inspect", shortcut: "I" },
-        { id: "colorpicker", icon: "💧", label: "Color Picker", "shortcut": "C" },
-        { id: "measure", icon: "📏", label: "Measure", shortcut: "M" },
+        { id: "select", iconKey: "select", label: "Select", shortcut: "S" },
+        { id: "rect", iconKey: "rect", label: "Rectangle", shortcut: "R" },
+        { id: "circle", iconKey: "circle", label: "Circle", shortcut: "O" },
+        { id: "arrow", iconKey: "arrow", label: "Arrow", shortcut: "A" },
+        { id: "freehand", iconKey: "freehand", label: "Freehand", shortcut: "F" },
+        { id: "inspect", iconKey: "inspect", label: "Inspect", shortcut: "I" },
+        { id: "colorpicker", iconKey: "colorpicker", label: "Color Picker", shortcut: "C" },
+        { id: "measure", iconKey: "measure", label: "Measure", shortcut: "M" },
     ];
     const COLORS = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#3b82f6", "#a855f7", "#ec4899", "#ffffff"];
     function buildToolbar() {
         toolbar.innerHTML = "";
+        toolbar.className = toolbarLayout === "horizontal" ? "horizontal" : "";
         // Drag handle
         const handle = document.createElement("div");
-        handle.style.cssText = "text-align:center;color:#4b5563;font-size:10px;letter-spacing:2px;cursor:move;padding:2px 0 6px;user-select:none;";
-        handle.textContent = "⋮⋮";
+        handle.className = "qa-drag-handle";
+        handle.textContent = toolbarLayout === "horizontal" ? "⋮⋮⋮" : "⋮⋮";
         toolbar.appendChild(handle);
+        // Layout toggle button
+        const layoutBtn = document.createElement("button");
+        layoutBtn.className = "qa-tool-btn qa-layout-toggle";
+        layoutBtn.innerHTML = toolbarLayout === "vertical" ? icons.layoutHorizontal : icons.layoutVertical;
+        layoutBtn.title = toolbarLayout === "vertical" ? "Switch to horizontal" : "Switch to vertical";
+        layoutBtn.addEventListener("click", toggleLayout);
+        toolbar.appendChild(layoutBtn);
+        // Divider after layout toggle
+        const divLayout = document.createElement("div");
+        divLayout.className = "qa-toolbar-divider";
+        toolbar.appendChild(divLayout);
         // Tool buttons
         const section = document.createElement("div");
         section.className = "qa-toolbar-section";
@@ -13656,44 +14347,131 @@ function initQATool() {
             const btn = document.createElement("button");
             btn.className = "qa-tool-btn" + (t.id === activeTool ? " active" : "");
             btn.dataset.tool = t.id;
-            btn.innerHTML = `${t.icon}<span class="qa-tooltip">${t.label} <kbd style="font-size:9px;opacity:0.6">${t.shortcut}</kbd></span>`;
+            btn.innerHTML = `${icons[t.iconKey]}<span class="qa-tooltip">${t.label} <kbd style="font-size:9px;opacity:0.6">${t.shortcut}</kbd></span>`;
             btn.addEventListener("click", () => setTool(t.id));
             section.appendChild(btn);
         });
         toolbar.appendChild(section);
-        // Divider
-        const div1 = document.createElement("div");
-        div1.className = "qa-toolbar-divider";
-        toolbar.appendChild(div1);
-        // Color swatches
-        const colorSection = document.createElement("div");
-        colorSection.className = "qa-toolbar-section";
-        colorSection.style.gap = "4px";
-        COLORS.forEach((c) => {
-            const swatch = document.createElement("span");
-            swatch.className = "qa-color-swatch";
-            swatch.style.background = c;
-            swatch.style.outline = c === activeColor ? "2px solid white" : "none";
-            swatch.style.outlineOffset = "1px";
-            swatch.title = c;
-            swatch.addEventListener("click", () => setColor(c));
-            colorSection.appendChild(swatch);
+        // Drawing style controls (only show for drawing tools)
+        const drawingTools = ["rect", "circle", "arrow", "freehand"];
+        if (drawingTools.includes(activeTool)) {
+            // Divider
+            const div1 = document.createElement("div");
+            div1.className = "qa-toolbar-divider";
+            toolbar.appendChild(div1);
+            const styleSection = document.createElement("div");
+            styleSection.className = "qa-toolbar-section qa-style-section";
+            // Fill color group
+            const fillGroup = document.createElement("div");
+            fillGroup.className = "qa-style-group";
+            const fillLabel = document.createElement("div");
+            fillLabel.className = "qa-style-label";
+            fillLabel.textContent = "Fill";
+            fillGroup.appendChild(fillLabel);
+            const fillSwatches = document.createElement("div");
+            fillSwatches.className = "qa-style-swatches";
+            const fillColors = ["transparent", ...COLORS];
+            fillColors.forEach((c) => {
+                const swatch = document.createElement("span");
+                swatch.className = "qa-color-swatch qa-small-swatch";
+                if (c === "transparent") {
+                    swatch.style.background = "linear-gradient(135deg, #ef4444 25%, transparent 25%, transparent 75%, #ef4444 75%), linear-gradient(135deg, #ef4444 25%, #1f2937 25%, #1f2937 75%, #ef4444 75%)";
+                    swatch.style.backgroundSize = "6px 6px";
+                    swatch.style.backgroundPosition = "0 0, 3px 3px";
+                }
+                else {
+                    swatch.style.background = c;
+                }
+                swatch.style.outline = c === activeFillColor ? "2px solid white" : "none";
+                swatch.style.outlineOffset = "1px";
+                swatch.title = c === "transparent" ? "No fill" : c;
+                swatch.addEventListener("click", () => setFillColor(c));
+                fillSwatches.appendChild(swatch);
+            });
+            fillGroup.appendChild(fillSwatches);
+            styleSection.appendChild(fillGroup);
+            // Stroke color group
+            const strokeGroup = document.createElement("div");
+            strokeGroup.className = "qa-style-group";
+            const strokeLabel = document.createElement("div");
+            strokeLabel.className = "qa-style-label";
+            strokeLabel.textContent = "Stroke";
+            strokeGroup.appendChild(strokeLabel);
+            const strokeSwatches = document.createElement("div");
+            strokeSwatches.className = "qa-style-swatches";
+            COLORS.forEach((c) => {
+                const swatch = document.createElement("span");
+                swatch.className = "qa-color-swatch qa-small-swatch";
+                swatch.style.background = c;
+                swatch.style.outline = c === activeStrokeColor ? "2px solid white" : "none";
+                swatch.style.outlineOffset = "1px";
+                swatch.title = c;
+                swatch.addEventListener("click", () => setStrokeColor(c));
+                strokeSwatches.appendChild(swatch);
+            });
+            strokeGroup.appendChild(strokeSwatches);
+            styleSection.appendChild(strokeGroup);
+            // Stroke style group
+            const styleGroup = document.createElement("div");
+            styleGroup.className = "qa-style-group";
+            const strokeStyleLabel = document.createElement("div");
+            strokeStyleLabel.className = "qa-style-label";
+            strokeStyleLabel.textContent = "Style";
+            styleGroup.appendChild(strokeStyleLabel);
+            const styleButtons = document.createElement("div");
+            styleButtons.className = "qa-stroke-style-buttons";
+            const styles = [
+                { id: "solid", label: "━" },
+                { id: "dashed", label: "┉" },
+                { id: "dotted", label: "┈" }
+            ];
+            styles.forEach((s) => {
+                const btn = document.createElement("button");
+                btn.className = "qa-stroke-style-btn" + (s.id === activeStrokeStyle ? " active" : "");
+                btn.textContent = s.label;
+                btn.title = s.id.charAt(0).toUpperCase() + s.id.slice(1);
+                btn.addEventListener("click", () => setStrokeStyle(s.id));
+                styleButtons.appendChild(btn);
+            });
+            styleGroup.appendChild(styleButtons);
+            styleSection.appendChild(styleGroup);
+            toolbar.appendChild(styleSection);
+        }
+        // Divider before action buttons
+        const divAction = document.createElement("div");
+        divAction.className = "qa-toolbar-divider";
+        toolbar.appendChild(divAction);
+        // Quick draw mode toggle
+        const quickDrawBtn = document.createElement("button");
+        quickDrawBtn.className = "qa-tool-btn" + (quickDrawMode ? " active" : "");
+        quickDrawBtn.innerHTML = quickDrawMode
+            ? `${icons.lightning}<span class="qa-tooltip">Quick Draw ON (no dialogs) <kbd style="font-size:9px;opacity:0.6">Q</kbd></span>`
+            : `${icons.note}<span class="qa-tooltip">Add Notes ON (show dialog) <kbd style="font-size:9px;opacity:0.6">Q</kbd></span>`;
+        quickDrawBtn.addEventListener("click", toggleQuickDraw);
+        toolbar.appendChild(quickDrawBtn);
+        // Clear all button
+        const clearBtn = document.createElement("button");
+        clearBtn.className = "qa-tool-btn";
+        clearBtn.innerHTML = `${icons.trash}<span class="qa-tooltip">Clear all drawings <kbd style="font-size:9px;opacity:0.6">X</kbd></span>`;
+        clearBtn.addEventListener("click", () => {
+            if (store.count() > 0 && confirm(`Delete all ${store.count()} annotation(s)?`)) {
+                store.clear();
+                canvasMgr.setAnnotations([]);
+                if (panelOpen)
+                    renderPanel();
+            }
         });
-        toolbar.appendChild(colorSection);
-        // Divider
-        const div2 = document.createElement("div");
-        div2.className = "qa-toolbar-divider";
-        toolbar.appendChild(div2);
+        toolbar.appendChild(clearBtn);
         // Panel toggle
         const panelBtn = document.createElement("button");
         panelBtn.className = "qa-tool-btn";
-        panelBtn.innerHTML = `📋<span class="qa-tooltip">Annotations panel <kbd style="font-size:9px;opacity:0.6">P</kbd></span>`;
+        panelBtn.innerHTML = `${icons.panel}<span class="qa-tooltip">Annotations panel <kbd style="font-size:9px;opacity:0.6">P</kbd></span>`;
         panelBtn.addEventListener("click", togglePanel);
         toolbar.appendChild(panelBtn);
         // Toggle off
         const offBtn = document.createElement("button");
         offBtn.className = "qa-tool-btn";
-        offBtn.innerHTML = `👁<span class="qa-tooltip">Hide/Show <kbd style="font-size:9px;opacity:0.6">H</kbd></span>`;
+        offBtn.innerHTML = `${icons.eye}<span class="qa-tooltip">Hide/Show <kbd style="font-size:9px;opacity:0.6">H</kbd></span>`;
         offBtn.addEventListener("click", toggleEnabled);
         toolbar.appendChild(offBtn);
     }
@@ -13718,6 +14496,44 @@ function initQATool() {
     function setColor(color) {
         activeColor = color;
         canvasMgr.setColor(color);
+        buildToolbar();
+    }
+    function setFillColor(color) {
+        activeFillColor = color;
+        canvasMgr.setFillColor(color);
+        buildToolbar();
+    }
+    function setStrokeColor(color) {
+        activeStrokeColor = color;
+        activeColor = color; // Update active color too for backward compatibility
+        canvasMgr.setColor(color);
+        canvasMgr.setStrokeColor(color);
+        buildToolbar();
+    }
+    function setStrokeStyle(style) {
+        activeStrokeStyle = style;
+        canvasMgr.setStrokeStyle(style);
+        buildToolbar();
+    }
+    function toggleLayout() {
+        toolbarLayout = toolbarLayout === "vertical" ? "horizontal" : "vertical";
+        localStorage.setItem("qa-toolbar-layout", toolbarLayout);
+        // Reset toolbar position to default
+        if (toolbarLayout === "horizontal") {
+            toolbar.style.left = "50%";
+            toolbar.style.top = "16px";
+            toolbar.style.transform = "translateX(-50%)";
+        }
+        else {
+            toolbar.style.left = "16px";
+            toolbar.style.top = "50%";
+            toolbar.style.transform = "translateY(-50%)";
+        }
+        buildToolbar();
+    }
+    function toggleQuickDraw() {
+        quickDrawMode = !quickDrawMode;
+        localStorage.setItem("qa-quick-draw", quickDrawMode.toString());
         buildToolbar();
     }
     // ── Panel ──────────────────────────────────────────────────────────────────
@@ -13745,13 +14561,18 @@ function initQATool() {
       <div class="qa-panel-list" id="qa-panel-list">
         ${annotations.length === 0
             ? `<div class="qa-empty-state">
-               <div class="qa-empty-icon">📝</div>
+               <div class="qa-empty-icon">
+                 <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
+                   <rect x="10" y="8" width="28" height="32" rx="2" stroke="currentColor" stroke-width="2"/>
+                   <path d="M16 16H32M16 22H32M16 28H24" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                 </svg>
+               </div>
                <p>No annotations yet.<br>Use drawing tools to mark up the page.</p>
              </div>`
             : annotations.map((ann, i) => `
               <div class="qa-annotation-item" data-id="${ann.id}">
                 <div class="qa-item-top">
-                  <span class="qa-item-type-badge qa-badge-${ann.type}">${ann.type}</span>
+                  ${ann.type ? `<span class="qa-item-type-badge qa-badge-${ann.type}">${ann.type}</span>` : `<span class="qa-item-type-badge" style="background:#6b7280">draw</span>`}
                   <span class="qa-item-color-dot" style="background:${ann.color}"></span>
                   <span class="qa-item-tool">${ann.tool}</span>
                   <span style="flex:1"></span>
@@ -13790,15 +14611,22 @@ function initQATool() {
     }
     // ── Comment dialog ─────────────────────────────────────────────────────────
     function showCommentDialog(partial, x, y) {
-        let selectedType = "bug";
+        let selectedType = null;
         const dialog = document.createElement("div");
         dialog.id = "qa-comment-dialog";
+        const dialogIcons = {
+            bug: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2C6.895 2 6 2.895 6 4C6 4.74 6.402 5.387 7 5.732V7H5.5C5.224 7 5 7.224 5 7.5V8.5C5 8.776 5.224 9 5.5 9H7V10H5.5C5.224 10 5 10.224 5 10.5V11.5C5 11.776 5.224 12 5.5 12H7C7 13.105 7.895 14 9 14C10.105 14 11 13.105 11 12H12.5C12.776 12 13 11.776 13 11.5V10.5C13 10.224 12.776 10 12.5 10H11V9H12.5C12.776 9 13 8.776 13 8.5V7.5C13 7.224 12.776 7 12.5 7H11V5.732C11.598 5.387 12 4.74 12 4C12 2.895 11.105 2 10 2C9.5 2 9.065 2.196 8.732 2.5C8.535 2.187 8.287 1.913 8 1.686C7.713 1.913 7.465 2.187 7.268 2.5C6.935 2.196 6.5 2 6 2Z"/></svg>',
+            improvement: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1L9.5 5.5L14 7L9.5 8.5L8 13L6.5 8.5L2 7L6.5 5.5L8 1Z"/></svg>',
+            question: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="12" r="1"/><path d="M8 2C5.791 2 4 3.791 4 6H6C6 4.895 6.895 4 8 4C9.105 4 10 4.895 10 6C10 7 9 7.5 8.5 8.5C8 9.5 8 10 8 10H10C10 10 10 9.5 10.5 8.5C11 7.5 12 7 12 6C12 3.791 10.209 2 8 2Z"/></svg>',
+            draw: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M11.5 2L14 4.5L5.5 13H3V10.5L11.5 2Z"/></svg>'
+        };
         dialog.innerHTML = `
       <h4>Add Annotation</h4>
       <div class="qa-type-row">
-        <button class="qa-type-btn active-bug" data-type="bug">🐛 Bug</button>
-        <button class="qa-type-btn" data-type="improvement">✨ Improve</button>
-        <button class="qa-type-btn" data-type="question">❓ Question</button>
+        <button class="qa-type-btn" data-type="bug">${dialogIcons.bug} Bug</button>
+        <button class="qa-type-btn" data-type="improvement">${dialogIcons.improvement} Improve</button>
+        <button class="qa-type-btn" data-type="question">${dialogIcons.question} Question</button>
+        <button class="qa-type-btn" data-type="none">${dialogIcons.draw} Draw Only</button>
       </div>
       <textarea class="qa-dialog-textarea" rows="3" placeholder="Add a comment (optional)…"></textarea>
       <div class="qa-dialog-actions">
@@ -13823,8 +14651,14 @@ function initQATool() {
                     b.className = "qa-type-btn";
                 });
                 const type = btn.dataset.type;
-                btn.classList.add(`active-${type}`);
-                selectedType = type;
+                if (type === "none") {
+                    selectedType = null;
+                    btn.classList.add("active-none");
+                }
+                else {
+                    selectedType = type;
+                    btn.classList.add(`active-${type}`);
+                }
             });
         });
         dialog.querySelector(".qa-btn-cancel")?.addEventListener("click", () => {
@@ -13834,9 +14668,12 @@ function initQATool() {
             const comment = dialog.querySelector(".qa-dialog-textarea").value.trim();
             const annotation = {
                 id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                type: selectedType,
+                ...(selectedType && { type: selectedType }),
                 comment,
                 color: activeColor,
+                fillColor: activeFillColor,
+                strokeColor: activeStrokeColor,
+                strokeStyle: activeStrokeStyle,
                 createdAt: Date.now(),
                 pageUrl: window.location.href,
                 ...partial,
@@ -13853,9 +14690,36 @@ function initQATool() {
     // ── Canvas events ──────────────────────────────────────────────────────────
     canvasMgr.onComplete((partial) => {
         pendingAnnotation = partial;
-        const cx = partial.x ?? partial.x1 ?? partial.points?.[0]?.x ?? window.innerWidth / 2;
-        const cy = partial.y ?? partial.y1 ?? partial.points?.[0]?.y ?? window.innerHeight / 2;
-        showCommentDialog(partial, cx, cy);
+        if (quickDrawMode) {
+            // Quick draw mode: save immediately without dialog
+            const annotation = {
+                id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                comment: "",
+                color: activeColor,
+                fillColor: activeFillColor,
+                strokeColor: activeStrokeColor,
+                strokeStyle: activeStrokeStyle,
+                createdAt: Date.now(),
+                pageUrl: window.location.href,
+                ...partial,
+            };
+            store.add(annotation);
+            canvasMgr.setAnnotations(store.getAll());
+            if (panelOpen)
+                renderPanel();
+        }
+        else {
+            // Show dialog for adding notes
+            const cx = partial.x ?? partial.x1 ?? partial.points?.[0]?.x ?? window.innerWidth / 2;
+            const cy = partial.y ?? partial.y1 ?? partial.points?.[0]?.y ?? window.innerHeight / 2;
+            showCommentDialog(partial, cx, cy);
+        }
+    });
+    canvasMgr.onUpdate((annotation) => {
+        // Update annotation in store when resized/modified
+        store.update(annotation);
+        if (panelOpen)
+            renderPanel();
     });
     canvas.addEventListener("mousedown", (e) => canvasMgr.handleMouseDown(e));
     canvas.addEventListener("mousemove", (e) => canvasMgr.handleMouseMove(e));
@@ -13875,6 +14739,16 @@ function initQATool() {
             togglePanel();
         if (key === "h")
             toggleEnabled();
+        if (key === "q")
+            toggleQuickDraw();
+        if (key === "x") {
+            if (store.count() > 0 && confirm(`Delete all ${store.count()} annotation(s)?`)) {
+                store.clear();
+                canvasMgr.setAnnotations([]);
+                if (panelOpen)
+                    renderPanel();
+            }
+        }
         if (key === "escape") {
             setTool("select");
             document.getElementById("qa-comment-dialog")?.remove();
@@ -13897,7 +14771,7 @@ function initQATool() {
     let dragOffX = 0, dragOffY = 0, draggingToolbar = false;
     toolbar.addEventListener("mousedown", (e) => {
         const target = e.target;
-        if (target.closest(".qa-tool-btn") || target.closest(".qa-color-swatch"))
+        if (target.closest(".qa-tool-btn") || target.closest(".qa-color-swatch") || target.closest(".qa-stroke-style-btn"))
             return;
         draggingToolbar = true;
         const rect = toolbar.getBoundingClientRect();
@@ -13915,6 +14789,15 @@ function initQATool() {
     document.addEventListener("mouseup", () => { draggingToolbar = false; });
     // ── Init ───────────────────────────────────────────────────────────────────
     canvasMgr.setColor(activeColor);
+    canvasMgr.setFillColor(activeFillColor);
+    canvasMgr.setStrokeColor(activeStrokeColor);
+    canvasMgr.setStrokeStyle(activeStrokeStyle);
+    // Set initial toolbar position based on layout
+    if (toolbarLayout === "horizontal") {
+        toolbar.style.left = "50%";
+        toolbar.style.top = "16px";
+        toolbar.style.transform = "translateX(-50%)";
+    }
     setTool("rect"); // Start with rect tool selected
     buildToolbar();
     renderPanel();

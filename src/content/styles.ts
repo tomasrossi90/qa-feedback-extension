@@ -22,10 +22,67 @@ export const INJECTED_STYLES = `
   user-select: none;
   min-width: 48px;
   cursor: move;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+#qa-toolbar::-webkit-scrollbar {
+  width: 4px;
+}
+
+#qa-toolbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#qa-toolbar::-webkit-scrollbar-thumb {
+  background: rgba(255,255,255,0.2);
+  border-radius: 2px;
+}
+
+#qa-toolbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(255,255,255,0.3);
+}
+
+#qa-toolbar.horizontal {
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  flex-direction: row;
+  padding: 6px 10px;
+  max-height: none;
+  max-width: calc(100vw - 32px);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+#qa-toolbar.horizontal::-webkit-scrollbar {
+  height: 4px;
+  width: auto;
 }
 
 #qa-toolbar.qa-hidden {
   display: none;
+}
+
+.qa-drag-handle {
+  text-align: center;
+  color: #4b5563;
+  font-size: 10px;
+  letter-spacing: 2px;
+  cursor: move;
+  padding: 2px 0 6px;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-drag-handle {
+  padding: 0 6px 0 2px;
+  writing-mode: horizontal-tb;
+}
+
+.qa-layout-toggle {
+  flex-shrink: 0;
 }
 
 .qa-toolbar-section {
@@ -34,9 +91,20 @@ export const INJECTED_STYLES = `
   gap: 2px;
 }
 
+#qa-toolbar.horizontal .qa-toolbar-section {
+  flex-direction: row;
+}
+
 .qa-toolbar-divider {
   height: 1px;
   background: rgba(255,255,255,0.08);
+  margin: 4px 4px;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-toolbar-divider {
+  width: 1px;
+  height: auto;
   margin: 4px 4px;
 }
 
@@ -54,6 +122,14 @@ export const INJECTED_STYLES = `
   font-size: 16px;
   transition: background 0.15s, color 0.15s, border-color 0.15s;
   position: relative;
+  padding: 0;
+}
+
+.qa-tool-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .qa-tool-btn:hover {
@@ -97,6 +173,108 @@ export const INJECTED_STYLES = `
   cursor: pointer;
   margin: 2px auto;
   display: block;
+}
+
+.qa-small-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid rgba(255,255,255,0.25);
+  margin: 0;
+  display: inline-block;
+}
+
+.qa-style-section {
+  padding: 8px 4px;
+  background: rgba(0,0,0,0.2);
+  border-radius: 8px;
+  margin: 4px 0;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-style-section {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 12px;
+  margin: 0;
+}
+
+.qa-style-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#qa-toolbar.horizontal .qa-style-group {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.qa-style-label {
+  font-size: 9px;
+  color: #9ca3af;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 4px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+#qa-toolbar.horizontal .qa-style-label {
+  margin-bottom: 0;
+}
+
+.qa-style-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  justify-content: center;
+  margin-bottom: 8px;
+  padding: 0 2px;
+}
+
+#qa-toolbar.horizontal .qa-style-swatches {
+  margin-bottom: 0;
+  flex-wrap: nowrap;
+}
+
+.qa-stroke-style-buttons {
+  display: flex;
+  gap: 2px;
+  justify-content: center;
+}
+
+#qa-toolbar.horizontal .qa-stroke-style-buttons {
+  flex-wrap: nowrap;
+}
+
+.qa-stroke-style-btn {
+  flex: 1;
+  padding: 4px 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: rgba(255,255,255,0.05);
+  color: #9ca3af;
+  font-size: 16px;
+  cursor: pointer;
+  transition: all 0.15s;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.qa-stroke-style-btn:hover {
+  background: rgba(255,255,255,0.1);
+  color: #f9fafb;
+}
+
+.qa-stroke-style-btn.active {
+  background: rgba(99,179,255,0.25);
+  border-color: rgba(99,179,255,0.5);
+  color: #63b3ff;
 }
 
 /* ── Canvas overlay ───────────────────────────── */
@@ -153,14 +331,15 @@ export const INJECTED_STYLES = `
 }
 
 .qa-type-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 6px;
   margin-bottom: 10px;
 }
 
 .qa-type-btn {
   flex: 1;
-  padding: 5px 0;
+  padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid rgba(255,255,255,0.1);
   background: rgba(255,255,255,0.05);
@@ -169,11 +348,21 @@ export const INJECTED_STYLES = `
   cursor: pointer;
   transition: all 0.15s;
   font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.qa-type-btn svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
 }
 .qa-type-btn:hover { background: rgba(255,255,255,0.1); color: #f9fafb; }
 .qa-type-btn.active-bug    { background: rgba(239,68,68,0.25); border-color: #ef4444; color: #fca5a5; }
 .qa-type-btn.active-improvement { background: rgba(34,197,94,0.2); border-color: #22c55e; color: #86efac; }
 .qa-type-btn.active-question    { background: rgba(234,179,8,0.2); border-color: #eab308; color: #fde047; }
+.qa-type-btn.active-none    { background: rgba(99,179,255,0.2); border-color: #63b3ff; color: #93c5fd; }
 
 .qa-dialog-textarea {
   width: 100%;
@@ -287,6 +476,32 @@ export const INJECTED_STYLES = `
   font-size: 10px;
   color: #f9fafb;
   line-height: 1.6;
+}
+
+/* ── Color picker cursor ─────────────────────────── */
+#qa-color-cursor {
+  position: fixed;
+  z-index: 2147483644;
+  width: 20px;
+  height: 20px;
+  pointer-events: none;
+  border: 2px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0,0,0,0.8), 0 0 8px rgba(0,0,0,0.4);
+}
+
+#qa-color-cursor::before {
+  content: '';
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  background: white;
+  border: 1px solid black;
+  border-radius: 50%;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 2px rgba(0,0,0,0.6);
 }
 
 /* ── Measure tooltip ──────────────────────────── */
@@ -467,7 +682,15 @@ export const INJECTED_STYLES = `
   padding: 40px 20px;
   color: #4b5563;
 }
-.qa-empty-state .qa-empty-icon { font-size: 32px; margin-bottom: 10px; }
+.qa-empty-state .qa-empty-icon {
+  margin-bottom: 12px;
+  display: flex;
+  justify-content: center;
+  opacity: 0.4;
+}
+.qa-empty-state .qa-empty-icon svg {
+  display: block;
+}
 .qa-empty-state p { font-size: 12px; line-height: 1.6; }
 
 /* ── Inspect highlight ─────────────────────────── */

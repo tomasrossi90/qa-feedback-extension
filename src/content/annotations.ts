@@ -33,6 +33,15 @@ export class AnnotationStore {
     this.notify();
   }
 
+  update(annotation: Annotation) {
+    const index = this.annotations.findIndex((a) => a.id === annotation.id);
+    if (index !== -1) {
+      this.annotations[index] = annotation;
+      this.save();
+      this.notify();
+    }
+  }
+
   remove(id: string) {
     this.annotations = this.annotations.filter((a) => a.id !== id);
     this.save();

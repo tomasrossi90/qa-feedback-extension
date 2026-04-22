@@ -4,6 +4,7 @@ export class ColorPicker {
   private magnifier: HTMLElement;
   private magCanvas: HTMLCanvasElement;
   private colorInfo: HTMLElement;
+  private cursor: HTMLElement;
   private screenshotCanvas: HTMLCanvasElement | null = null;
   private screenshotCtx: CanvasRenderingContext2D | null = null;
   private active = false;
@@ -24,6 +25,12 @@ export class ColorPicker {
     this.magnifier.appendChild(this.magCanvas);
     this.magnifier.appendChild(this.colorInfo);
     document.body.appendChild(this.magnifier);
+
+    // Custom cursor element
+    this.cursor = document.createElement("div");
+    this.cursor.id = "qa-color-cursor";
+    this.cursor.style.display = "none";
+    document.body.appendChild(this.cursor);
   }
 
   enable(cb?: (result: ColorResult) => void) {
@@ -33,6 +40,7 @@ export class ColorPicker {
     this.captureScreen();
     document.addEventListener("mousemove", this.onMove);
     document.addEventListener("click", this.onClick, true);
+    this.cursor.style.display = "block";
   }
 
   disable() {
@@ -41,6 +49,7 @@ export class ColorPicker {
     document.removeEventListener("mousemove", this.onMove);
     document.removeEventListener("click", this.onClick, true);
     this.magnifier.style.display = "none";
+    this.cursor.style.display = "none";
   }
 
   private captureScreen() {
@@ -69,6 +78,10 @@ export class ColorPicker {
 
     this.magnifier.style.display = "block";
 
+    // Position custom cursor
+    this.cursor.style.left = (mx - 10) + "px";
+    this.cursor.style.top = (my - 10) + "px";
+
     // Position magnifier
     let lx = mx + 20;
     let ly = my + 20;
@@ -89,15 +102,36 @@ export class ColorPicker {
       mctx.clearRect(0, 0, this.magCanvas.width, this.magCanvas.height);
       mctx.drawImage(this.screenshotCanvas, sx, sy, sw, sh, 0, 0, this.magCanvas.width, this.magCanvas.height);
 
-      // Crosshair
-      mctx.strokeStyle = "rgba(255,255,255,0.8)";
-      mctx.lineWidth = 1;
+      // Crosshair with contrasting outline for visibility
       const cx = this.magCanvas.width / 2;
       const cy = this.magCanvas.height / 2;
+
+      // Draw black outline first
+      mctx.strokeStyle = "rgba(0,0,0,0.8)";
+      mctx.lineWidth = 3;
       mctx.beginPath();
       mctx.moveTo(cx, 0); mctx.lineTo(cx, this.magCanvas.height);
       mctx.moveTo(0, cy); mctx.lineTo(this.magCanvas.width, cy);
       mctx.stroke();
+
+      // Draw white crosshair on top
+      mctx.strokeStyle = "rgba(255,255,255,0.9)";
+      mctx.lineWidth = 1;
+      mctx.beginPath();
+      mctx.moveTo(cx, 0); mctx.lineTo(cx, this.magCanvas.height);
+      mctx.moveTo(0, cy); mctx.lineTo(this.magCanvas.width, cy);
+      mctx.stroke();
+
+      // Center pixel indicator - black outline
+      const centerSize = 8;
+      mctx.strokeStyle = "rgba(0,0,0,0.9)";
+      mctx.lineWidth = 3;
+      mctx.strokeRect(cx - centerSize/2, cy - centerSize/2, centerSize, centerSize);
+
+      // Center pixel indicator - white border
+      mctx.strokeStyle = "rgba(255,255,255,0.9)";
+      mctx.lineWidth = 1.5;
+      mctx.strokeRect(cx - centerSize/2, cy - centerSize/2, centerSize, centerSize);
 
       // Get pixel color
       const pixel = this.screenshotCtx.getImageData(mx, my, 1, 1).data;
@@ -169,5 +203,6 @@ export class ColorPicker {
   destroy() {
     this.disable();
     this.magnifier.remove();
+    this.cursor.remove();
   }
 }

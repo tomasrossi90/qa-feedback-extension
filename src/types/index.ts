@@ -8,6 +8,7 @@ export type ToolType =
   | "inspect"
   | "colorpicker"
   | "measure";
+export type StrokeStyle = "solid" | "dashed" | "dotted";
 
 export interface Point {
   x: number;
@@ -17,8 +18,11 @@ export interface Point {
 export interface Annotation {
   id: string;
   tool: "rect" | "circle" | "arrow" | "freehand";
-  type: AnnotationType;
-  color: string;
+  type?: AnnotationType;
+  color: string; // kept for backward compatibility
+  fillColor?: string;
+  strokeColor: string;
+  strokeStyle: StrokeStyle;
   comment: string;
   // rect / circle
   x?: number;
