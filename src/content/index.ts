@@ -553,6 +553,16 @@ function initQATool() {
       setTool("select");
       document.getElementById("qa-comment-dialog")?.remove();
     }
+    // Quick delete selected annotation
+    if (key === "delete" || key === "backspace") {
+      const selected = canvasMgr.getSelectedAnnotation();
+      if (selected) {
+        canvasMgr.deleteSelected();
+        store.remove(selected.id);
+        canvasMgr.setAnnotations(store.getAll());
+        if (panelOpen) renderPanel();
+      }
+    }
   });
 
   // ── Toggle ─────────────────────────────────────────────────────────────────

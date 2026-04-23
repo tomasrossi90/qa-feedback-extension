@@ -91,6 +91,18 @@ export class CanvasManager {
     this.onAnnotationUpdate = cb;
   }
 
+  getSelectedAnnotation(): Annotation | null {
+    return this.selectedAnnotation;
+  }
+
+  deleteSelected(): boolean {
+    if (!this.selectedAnnotation) return false;
+    const id = this.selectedAnnotation.id;
+    this.selectedAnnotation = null;
+    this.redraw();
+    return true;
+  }
+
   handleMouseDown(e: MouseEvent) {
     const mx = e.clientX;
     const my = e.clientY;

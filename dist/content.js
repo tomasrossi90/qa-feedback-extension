@@ -11898,6 +11898,17 @@ class CanvasManager {
     onUpdate(cb) {
         this.onAnnotationUpdate = cb;
     }
+    getSelectedAnnotation() {
+        return this.selectedAnnotation;
+    }
+    deleteSelected() {
+        if (!this.selectedAnnotation)
+            return false;
+        const id = this.selectedAnnotation.id;
+        this.selectedAnnotation = null;
+        this.redraw();
+        return true;
+    }
     handleMouseDown(e) {
         const mx = e.clientX;
         const my = e.clientY;
@@ -14752,6 +14763,17 @@ function initQATool() {
         if (key === "escape") {
             setTool("select");
             document.getElementById("qa-comment-dialog")?.remove();
+        }
+        // Quick delete selected annotation
+        if (key === "delete" || key === "backspace") {
+            const selected = canvasMgr.getSelectedAnnotation();
+            if (selected) {
+                canvasMgr.deleteSelected();
+                store.remove(selected.id);
+                canvasMgr.setAnnotations(store.getAll());
+                if (panelOpen)
+                    renderPanel();
+            }
         }
     });
     // ── Toggle ─────────────────────────────────────────────────────────────────
