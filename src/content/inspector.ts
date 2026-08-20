@@ -52,10 +52,11 @@ export class Inspector {
 
   private onClick = (e: MouseEvent) => {
     if (!this.active) return;
+    const target = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement;
+    // Let clicks on our own toolbar / popover pass through so tools stay switchable.
+    if (!target || target.closest("#qa-tool-root")) return;
     e.preventDefault();
     e.stopPropagation();
-    const target = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement;
-    if (!target || target.closest("#qa-tool-root")) return;
     const info = this.getInfo(target);
     if (this.onInspect) this.onInspect(info);
   };

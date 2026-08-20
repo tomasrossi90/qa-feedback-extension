@@ -11752,16 +11752,29 @@ function(t){t.__bidiEngine__=t.prototype.__bidiEngine__=function(t){var r,n,i,a,
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.AnnotationStore = void 0;
-const STORAGE_KEY = "qa_annotations";
+// Per-URL key so marks restore on the page they were made on and don't
+// bleed across different pages in the same tab.
+const STORAGE_PREFIX = "qa_annotations::";
+const HISTORY_CAP = 50;
+function storageKey() {
+    try {
+        return STORAGE_PREFIX + location.origin + location.pathname;
+    }
+    catch {
+        return STORAGE_PREFIX + "unknown";
+    }
+}
 class AnnotationStore {
     constructor() {
         this.annotations = [];
         this.listeners = [];
+        this.history = [];
+        this.future = [];
         this.load();
     }
     load() {
         try {
-            const raw = sessionStorage.getItem(STORAGE_KEY);
+            const raw = localStorage.getItem(storageKey());
             this.annotations = raw ? JSON.parse(raw) : [];
         }
         catch {
@@ -11770,17 +11783,26 @@ class AnnotationStore {
     }
     save() {
         try {
-            sessionStorage.setItem(STORAGE_KEY, JSON.stringify(this.annotations));
+            localStorage.setItem(storageKey(), JSON.stringify(this.annotations));
         }
         catch {
-            // Ignore storage errors
+            // Ignore storage errors (quota, disabled storage, etc.)
         }
     }
+    /** Deep-clone current state onto the undo stack. Call before a mutation. */
+    snapshot() {
+        this.history.push(this.annotations.map((a) => ({ ...a })));
+        if (this.history.length > HISTORY_CAP)
+            this.history.shift();
+        this.future = []; // any new action invalidates the redo stack
+    }
     add(annotation) {
+        this.snapshot();
         this.annotations.push(annotation);
         this.save();
         this.notify();
     }
+    /** Mutate-in-place update used during drag/resize — does NOT snapshot. */
     update(annotation) {
         const index = this.annotations.findIndex((a) => a.id === annotation.id);
         if (index !== -1) {
@@ -11790,6 +11812,7 @@ class AnnotationStore {
         }
     }
     remove(id) {
+        this.snapshot();
         this.annotations = this.annotations.filter((a) => a.id !== id);
         this.save();
         this.notify();
@@ -11801,9 +11824,38 @@ class AnnotationStore {
         return this.annotations.length;
     }
     clear() {
+        if (this.annotations.length === 0)
+            return;
+        this.snapshot();
         this.annotations = [];
         this.save();
         this.notify();
+    }
+    canUndo() {
+        return this.history.length > 0;
+    }
+    canRedo() {
+        return this.future.length > 0;
+    }
+    undo() {
+        const prev = this.history.pop();
+        if (!prev)
+            return false;
+        this.future.push(this.annotations.map((a) => ({ ...a })));
+        this.annotations = prev;
+        this.save();
+        this.notify();
+        return true;
+    }
+    redo() {
+        const next = this.future.pop();
+        if (!next)
+            return false;
+        this.history.push(this.annotations.map((a) => ({ ...a })));
+        this.annotations = next;
+        this.save();
+        this.notify();
+        return true;
     }
     subscribe(fn) {
         this.listeners.push(fn);
@@ -11827,14 +11879,16 @@ exports.AnnotationStore = AnnotationStore;
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.CanvasManager = void 0;
 class CanvasManager {
-    constructor(canvas) {
+    constructor(canvas, signal) {
         this.annotations = [];
         this.activeTool = "select";
         this.activeColor = "#ef4444";
         this.activeFillColor = "#ef444433";
         this.activeStrokeColor = "#ef4444";
         this.activeStrokeStyle = "solid";
-        // Drawing state
+        this.showPins = true;
+        // Drawing state — all coordinates below are in DOCUMENT space
+        // (clientX + scrollX, clientY + scrollY).
         this.isDrawing = false;
         this.startX = 0;
         this.startY = 0;
@@ -11842,17 +11896,28 @@ class CanvasManager {
         // Preview (ghost while drawing)
         this.previewX = 0;
         this.previewY = 0;
-        // Selection and resize
+        // Selection, resize and move
         this.selectedAnnotation = null;
         this.resizeHandle = null;
         this.isResizing = false;
+        this.isMoving = false;
+        this.moveLastX = 0;
+        this.moveLastY = 0;
+        this.gestureSnapshotted = false;
         this.onDrawComplete = null;
         this.onAnnotationUpdate = null;
+        this.onSelectionChange = null;
+        this.onGestureStart = null;
         this.canvas = canvas;
         this.ctx = canvas.getContext("2d");
         this.resize();
-        window.addEventListener("resize", () => this.resize());
+        window.addEventListener("resize", () => this.resize(), { signal });
+        // Marks are stored in document space, so re-render on scroll to keep
+        // them visually anchored to the page content.
+        window.addEventListener("scroll", () => this.redraw(), { passive: true, signal });
     }
+    get scrollX() { return window.scrollX; }
+    get scrollY() { return window.scrollY; }
     resize() {
         this.canvas.width = window.innerWidth;
         this.canvas.height = window.innerHeight;
@@ -11875,6 +11940,12 @@ class CanvasManager {
             measure: "crosshair",
         };
         document.body.style.cursor = cursors[tool] ?? "";
+        // Leaving select clears the active selection.
+        if (!isSelect && this.selectedAnnotation) {
+            this.selectedAnnotation = null;
+            this.onSelectionChange?.(null);
+            this.redraw();
+        }
     }
     setColor(color) {
         this.activeColor = color;
@@ -11888,8 +11959,17 @@ class CanvasManager {
     setStrokeStyle(style) {
         this.activeStrokeStyle = style;
     }
+    setShowPins(show) {
+        this.showPins = show;
+        this.redraw();
+    }
     setAnnotations(annotations) {
         this.annotations = annotations;
+        // Keep selection pointer valid against the new array.
+        if (this.selectedAnnotation) {
+            this.selectedAnnotation =
+                annotations.find((a) => a.id === this.selectedAnnotation.id) ?? null;
+        }
         this.redraw();
     }
     onComplete(cb) {
@@ -11898,23 +11978,39 @@ class CanvasManager {
     onUpdate(cb) {
         this.onAnnotationUpdate = cb;
     }
+    onSelect(cb) {
+        this.onSelectionChange = cb;
+    }
+    onGesture(cb) {
+        this.onGestureStart = cb;
+    }
     getSelectedAnnotation() {
         return this.selectedAnnotation;
+    }
+    selectById(id) {
+        this.selectedAnnotation = id ? this.annotations.find((a) => a.id === id) ?? null : null;
+        this.redraw();
     }
     deleteSelected() {
         if (!this.selectedAnnotation)
             return false;
-        const id = this.selectedAnnotation.id;
         this.selectedAnnotation = null;
         this.redraw();
         return true;
     }
+    /** Snapshot once per gesture, lazily on the first real movement. */
+    ensureGestureSnapshot() {
+        if (!this.gestureSnapshotted) {
+            this.onGestureStart?.();
+            this.gestureSnapshotted = true;
+        }
+    }
     handleMouseDown(e) {
-        const mx = e.clientX;
-        const my = e.clientY;
-        // Select mode: check for annotation selection or resize handles
+        const mx = e.clientX + this.scrollX;
+        const my = e.clientY + this.scrollY;
+        // Select mode: resize handle → move → selection
         if (this.activeTool === "select") {
-            // Check resize handles first
+            this.gestureSnapshotted = false;
             if (this.selectedAnnotation) {
                 const handle = this.getResizeHandle(mx, my, this.selectedAnnotation);
                 if (handle) {
@@ -11925,43 +12021,67 @@ class CanvasManager {
                     return;
                 }
             }
-            // Check for annotation selection
             const clicked = this.getAnnotationAtPoint(mx, my);
             if (clicked) {
+                const changed = clicked !== this.selectedAnnotation;
                 this.selectedAnnotation = clicked;
+                // Begin a potential move; snapshot deferred until actual drag.
+                this.isMoving = true;
+                this.moveLastX = mx;
+                this.moveLastY = my;
+                if (changed)
+                    this.onSelectionChange?.(clicked);
                 this.redraw();
                 return;
             }
-            else {
+            if (this.selectedAnnotation) {
                 this.selectedAnnotation = null;
-                this.redraw();
-                return;
+                this.onSelectionChange?.(null);
             }
+            this.redraw();
+            return;
         }
         // Drawing tools
         if (!["rect", "circle", "arrow", "freehand"].includes(this.activeTool))
             return;
         this.isDrawing = true;
-        this.startX = e.clientX;
-        this.startY = e.clientY;
+        this.startX = mx;
+        this.startY = my;
         if (this.activeTool === "freehand") {
-            this.freehandPoints = [{ x: e.clientX, y: e.clientY }];
+            this.freehandPoints = [{ x: mx, y: my }];
         }
     }
     handleMouseMove(e) {
-        const mx = e.clientX;
-        const my = e.clientY;
-        // Handle resizing
+        const mx = e.clientX + this.scrollX;
+        const my = e.clientY + this.scrollY;
+        // Resizing
         if (this.isResizing && this.selectedAnnotation && this.resizeHandle) {
+            this.ensureGestureSnapshot();
             this.performResize(mx, my);
             this.redraw();
             return;
         }
-        // Update cursor for resize handles
-        if (this.activeTool === "select" && this.selectedAnnotation) {
+        // Moving a whole annotation
+        if (this.isMoving && this.selectedAnnotation) {
+            const dx = mx - this.moveLastX;
+            const dy = my - this.moveLastY;
+            if (dx !== 0 || dy !== 0) {
+                this.ensureGestureSnapshot();
+                this.translateAnnotation(this.selectedAnnotation, dx, dy);
+                this.moveLastX = mx;
+                this.moveLastY = my;
+                this.redraw();
+            }
+            return;
+        }
+        // Cursor feedback over handles / body in select mode
+        if (this.activeTool === "select" && this.selectedAnnotation && !this.isDrawing) {
             const handle = this.getResizeHandle(mx, my, this.selectedAnnotation);
             if (handle) {
                 this.canvas.style.cursor = this.getResizeCursor(handle);
+            }
+            else if (this.isPointInAnnotation(mx, my, this.selectedAnnotation)) {
+                this.canvas.style.cursor = "move";
             }
             else {
                 this.canvas.style.cursor = "default";
@@ -11978,20 +12098,30 @@ class CanvasManager {
         this.drawPreview();
     }
     handleMouseUp(e) {
-        // Handle resize end
+        // End resize
         if (this.isResizing) {
             this.isResizing = false;
             this.resizeHandle = null;
-            if (this.selectedAnnotation && this.onAnnotationUpdate) {
-                this.onAnnotationUpdate(this.selectedAnnotation);
+            if (this.gestureSnapshotted && this.selectedAnnotation) {
+                this.onAnnotationUpdate?.(this.selectedAnnotation);
             }
+            this.gestureSnapshotted = false;
+            return;
+        }
+        // End move
+        if (this.isMoving) {
+            this.isMoving = false;
+            if (this.gestureSnapshotted && this.selectedAnnotation) {
+                this.onAnnotationUpdate?.(this.selectedAnnotation);
+            }
+            this.gestureSnapshotted = false;
             return;
         }
         if (!this.isDrawing)
             return;
         this.isDrawing = false;
-        const endX = e.clientX;
-        const endY = e.clientY;
+        const endX = e.clientX + this.scrollX;
+        const endY = e.clientY + this.scrollY;
         let partial = null;
         switch (this.activeTool) {
             case "rect": {
@@ -12058,12 +12188,28 @@ class CanvasManager {
             this.onDrawComplete(partial);
         }
     }
+    translateAnnotation(ann, dx, dy) {
+        if (ann.x !== undefined)
+            ann.x += dx;
+        if (ann.y !== undefined)
+            ann.y += dy;
+        if (ann.x1 !== undefined)
+            ann.x1 += dx;
+        if (ann.y1 !== undefined)
+            ann.y1 += dy;
+        if (ann.x2 !== undefined)
+            ann.x2 += dx;
+        if (ann.y2 !== undefined)
+            ann.y2 += dy;
+        if (ann.points)
+            ann.points = ann.points.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+    }
     drawPreview() {
         const { ctx, startX, startY, previewX, previewY } = this;
         ctx.save();
+        ctx.translate(-this.scrollX, -this.scrollY);
         ctx.strokeStyle = this.activeStrokeColor;
         ctx.lineWidth = 2.5;
-        // Set stroke style for preview
         switch (this.activeStrokeStyle) {
             case "dashed":
                 ctx.setLineDash([8, 4]);
@@ -12072,7 +12218,7 @@ class CanvasManager {
                 ctx.setLineDash([2, 4]);
                 break;
             default:
-                ctx.setLineDash([6, 4]); // Animated preview dash for solid
+                ctx.setLineDash([6, 4]);
         }
         ctx.globalAlpha = 0.85;
         switch (this.activeTool) {
@@ -12081,12 +12227,10 @@ class CanvasManager {
                 const y = Math.min(startY, previewY);
                 const w = Math.abs(previewX - startX);
                 const h = Math.abs(previewY - startY);
-                // Fill preview
                 if (this.activeFillColor !== "transparent") {
                     ctx.fillStyle = this.activeFillColor;
                     ctx.fillRect(x, y, w, h);
                 }
-                // Stroke preview
                 ctx.strokeRect(x, y, w, h);
                 break;
             }
@@ -12095,12 +12239,10 @@ class CanvasManager {
                 const cy = (startY + previewY) / 2;
                 ctx.beginPath();
                 ctx.ellipse(cx, cy, Math.abs(previewX - startX) / 2, Math.abs(previewY - startY) / 2, 0, 0, Math.PI * 2);
-                // Fill preview
                 if (this.activeFillColor !== "transparent") {
                     ctx.fillStyle = this.activeFillColor;
                     ctx.fill();
                 }
-                // Stroke preview
                 ctx.stroke();
                 break;
             }
@@ -12123,16 +12265,14 @@ class CanvasManager {
         }
         ctx.restore();
     }
-    drawAnnotation(ann) {
+    drawAnnotation(ann, index) {
         const { ctx } = this;
         ctx.save();
-        // Use new properties if available, fallback to old color property
         const strokeColor = ann.strokeColor || ann.color;
         const fillColor = ann.fillColor !== undefined ? ann.fillColor : ann.color + "22";
         const strokeStyle = ann.strokeStyle || "solid";
         ctx.strokeStyle = strokeColor;
         ctx.lineWidth = 2.5;
-        // Set stroke style
         switch (strokeStyle) {
             case "dashed":
                 ctx.setLineDash([8, 4]);
@@ -12144,17 +12284,18 @@ class CanvasManager {
                 ctx.setLineDash([]);
         }
         ctx.globalAlpha = 0.9;
+        let pinX = 0;
+        let pinY = 0;
         switch (ann.tool) {
             case "rect":
                 if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
-                    // Fill
                     if (fillColor !== "transparent") {
                         ctx.fillStyle = fillColor;
                         ctx.fillRect(ann.x, ann.y, ann.width, ann.height);
                     }
-                    // Stroke
                     ctx.strokeRect(ann.x, ann.y, ann.width, ann.height);
-                    this.drawLabel(ann, ann.x, ann.y - 6);
+                    pinX = ann.x;
+                    pinY = ann.y;
                 }
                 break;
             case "circle":
@@ -12163,20 +12304,20 @@ class CanvasManager {
                     const cy = ann.y + ann.height / 2;
                     ctx.beginPath();
                     ctx.ellipse(cx, cy, ann.width / 2, ann.height / 2, 0, 0, Math.PI * 2);
-                    // Fill
                     if (fillColor !== "transparent") {
                         ctx.fillStyle = fillColor;
                         ctx.fill();
                     }
-                    // Stroke
                     ctx.stroke();
-                    this.drawLabel(ann, ann.x, ann.y - 6);
+                    pinX = ann.x;
+                    pinY = ann.y;
                 }
                 break;
             case "arrow":
                 if (ann.x1 !== undefined && ann.y1 !== undefined && ann.x2 !== undefined && ann.y2 !== undefined) {
                     this.drawArrow(ctx, ann.x1, ann.y1, ann.x2, ann.y2);
-                    this.drawLabel(ann, ann.x1, ann.y1 - 6);
+                    pinX = ann.x1;
+                    pinY = ann.y1;
                 }
                 break;
             case "freehand":
@@ -12187,10 +12328,13 @@ class CanvasManager {
                         ctx.lineTo(ann.points[i].x, ann.points[i].y);
                     }
                     ctx.stroke();
-                    this.drawLabel(ann, ann.points[0].x, ann.points[0].y - 6);
+                    pinX = ann.points[0].x;
+                    pinY = ann.points[0].y;
                 }
                 break;
         }
+        if (this.showPins)
+            this.drawPin(ann, index, pinX, pinY);
         ctx.restore();
     }
     drawArrow(ctx, x1, y1, x2, y2) {
@@ -12200,7 +12344,6 @@ class CanvasManager {
         ctx.moveTo(x1, y1);
         ctx.lineTo(x2, y2);
         ctx.stroke();
-        // Arrowhead
         ctx.beginPath();
         ctx.moveTo(x2, y2);
         ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
@@ -12208,50 +12351,40 @@ class CanvasManager {
         ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
         ctx.stroke();
     }
-    drawLabel(ann, x, y) {
-        if (!ann.comment && !ann.type)
-            return;
-        if (!ann.type)
-            return; // No label for draw-only annotations
+    /** Numbered badge that matches the panel order; severity tints the pin. */
+    drawPin(ann, index, x, y) {
         const { ctx } = this;
-        const typeColors = { bug: "#ef4444", improvement: "#22c55e", question: "#eab308" };
-        const color = typeColors[ann.type] ?? "#63b3ff";
-        const label = ann.type.charAt(0).toUpperCase() + ann.type.slice(1);
+        const severityColors = {
+            critical: "#ef4444", major: "#f97316", minor: "#eab308",
+        };
+        const typeColors = {
+            bug: "#ef4444", improvement: "#22c55e", question: "#eab308",
+        };
+        const badgeColor = (ann.severity && severityColors[ann.severity]) ||
+            (ann.type && typeColors[ann.type]) ||
+            ann.strokeColor || ann.color || "#2563eb";
+        const r = 10;
+        const cx = x + r;
+        const cy = y - r - 2;
+        const label = String(index + 1);
         ctx.save();
-        ctx.font = "bold 10px -apple-system, sans-serif";
-        const textW = ctx.measureText(label).width + 10;
-        ctx.fillStyle = color + "dd";
-        this.roundRect(ctx, x, y - 14, textW, 14, 4);
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fillStyle = badgeColor;
         ctx.fill();
-        ctx.fillStyle = "#fff";
-        ctx.fillText(label, x + 5, y - 3);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 11px -apple-system, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, cx, cy + 0.5);
         ctx.restore();
     }
-    roundRect(ctx, x, y, w, h, r) {
-        ctx.beginPath();
-        ctx.moveTo(x + r, y);
-        ctx.lineTo(x + w - r, y);
-        ctx.arcTo(x + w, y, x + w, y + r, r);
-        ctx.lineTo(x + w, y + h - r);
-        ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
-        ctx.lineTo(x + r, y + h);
-        ctx.arcTo(x, y + h, x, y + h - r, r);
-        ctx.lineTo(x, y + r);
-        ctx.arcTo(x, y, x + r, y, r);
-        ctx.closePath();
-    }
-    highlightAnnotation(id) {
-        this.redraw();
-        if (!id)
-            return;
-        const ann = this.annotations.find((a) => a.id === id);
-        if (!ann)
-            return;
-        this.selectedAnnotation = ann;
-        this.drawSelectionAndHandles();
-    }
     getAnnotationAtPoint(x, y) {
-        // Check in reverse order (top annotations first)
         for (let i = this.annotations.length - 1; i >= 0; i--) {
             const ann = this.annotations[i];
             if (this.isPointInAnnotation(x, y, ann)) {
@@ -12332,7 +12465,6 @@ class CanvasManager {
             const y2 = ann.y + ann.height;
             const cx = ann.x + ann.width / 2;
             const cy = ann.y + ann.height / 2;
-            // Corner handles
             if (Math.abs(x - x1) < handleSize && Math.abs(y - y1) < handleSize)
                 return "nw";
             if (Math.abs(x - x2) < handleSize && Math.abs(y - y1) < handleSize)
@@ -12341,7 +12473,6 @@ class CanvasManager {
                 return "sw";
             if (Math.abs(x - x2) < handleSize && Math.abs(y - y2) < handleSize)
                 return "se";
-            // Edge handles
             if (Math.abs(x - cx) < handleSize && Math.abs(y - y1) < handleSize)
                 return "n";
             if (Math.abs(x - cx) < handleSize && Math.abs(y - y2) < handleSize)
@@ -12418,7 +12549,6 @@ class CanvasManager {
                     ann.width = origW + dx;
                     break;
             }
-            // Prevent negative dimensions
             if (ann.width < 10) {
                 ann.width = 10;
                 if (this.resizeHandle.includes("w"))
@@ -12453,7 +12583,6 @@ class CanvasManager {
         const ann = this.selectedAnnotation;
         const { ctx } = this;
         ctx.save();
-        // Draw selection outline
         ctx.strokeStyle = "#63b3ff";
         ctx.lineWidth = 2;
         ctx.setLineDash([4, 4]);
@@ -12482,12 +12611,10 @@ class CanvasManager {
         const y2 = y + h;
         const cx = x + w / 2;
         const cy = y + h / 2;
-        // Corners
         this.drawHandle(x1, y1);
         this.drawHandle(x2, y1);
         this.drawHandle(x1, y2);
         this.drawHandle(x2, y2);
-        // Edges
         this.drawHandle(cx, y1);
         this.drawHandle(cx, y2);
         this.drawHandle(x1, cy);
@@ -12506,11 +12633,13 @@ class CanvasManager {
     redraw() {
         const { ctx, canvas } = this;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        for (const ann of this.annotations) {
-            this.drawAnnotation(ann);
-        }
-        // Draw selection and handles
+        // Draw everything translated by the current scroll so document-space
+        // marks render at the correct on-screen position.
+        ctx.save();
+        ctx.translate(-this.scrollX, -this.scrollY);
+        this.annotations.forEach((ann, i) => this.drawAnnotation(ann, i));
         this.drawSelectionAndHandles();
+        ctx.restore();
     }
 }
 exports.CanvasManager = CanvasManager;
@@ -12535,6 +12664,13 @@ class ColorPicker {
                 return;
             const mx = e.clientX;
             const my = e.clientY;
+            // Over our own UI (toolbar / popover): stand down so the buttons stay usable.
+            if (e.target?.closest?.("#qa-tool-root")) {
+                this.magnifier.style.display = "none";
+                this.cursor.style.display = "none";
+                return;
+            }
+            this.cursor.style.display = "block";
             this.magnifier.style.display = "block";
             // Position custom cursor
             this.cursor.style.left = (mx - 10) + "px";
@@ -12615,6 +12751,9 @@ class ColorPicker {
         };
         this.onClick = (e) => {
             if (!this.active)
+                return;
+            // Let clicks on our own toolbar / popover pass through untouched.
+            if (e.target?.closest?.("#qa-tool-root"))
                 return;
             e.preventDefault();
             e.stopPropagation();
@@ -12758,27 +12897,27 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.exportPNG = exportPNG;
 exports.exportPDF = exportPDF;
 async function exportPNG(annotations) {
-    // Capture page screenshot
     const dataUrl = await captureScreenshot();
     if (!dataUrl) {
-        alert("Could not capture screenshot.");
+        alert("Could not capture screenshot. Make sure the page is in focus and try again.");
         return;
     }
     const img = new Image();
     img.src = dataUrl;
     await new Promise((res) => (img.onload = res));
+    // Render at device pixel ratio for a crisp shareable image.
+    const dpr = window.devicePixelRatio || 1;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
     const canvas = document.createElement("canvas");
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
     const ctx = canvas.getContext("2d");
-    // Draw page screenshot scaled to viewport
-    const scaleX = window.innerWidth / img.naturalWidth;
-    const scaleY = window.innerHeight / img.naturalHeight;
-    const scale = Math.min(scaleX, scaleY);
-    ctx.drawImage(img, 0, 0, img.naturalWidth * scale, img.naturalHeight * scale);
-    // Draw annotations on top
-    drawAnnotationsOnCanvas(ctx, annotations);
-    // Download
+    ctx.scale(dpr, dpr);
+    // The screenshot already covers the visible viewport — draw it to fill.
+    ctx.drawImage(img, 0, 0, vw, vh);
+    // Annotations are stored in document space; convert to viewport space.
+    drawAnnotationsOnCanvas(ctx, annotations, window.scrollX, window.scrollY);
     const link = document.createElement("a");
     link.download = `qa-feedback-${Date.now()}.png`;
     link.href = canvas.toDataURL("image/png");
@@ -12786,7 +12925,6 @@ async function exportPNG(annotations) {
 }
 async function exportPDF(annotations) {
     const dataUrl = await captureScreenshot();
-    // Dynamically import jspdf to keep bundle manageable
     const { jsPDF } = await Promise.resolve().then(() => __importStar(__webpack_require__(5085)));
     const pdf = new jsPDF({ orientation: "landscape", unit: "px", format: [window.innerWidth, window.innerHeight] });
     // Page 1: annotated screenshot
@@ -12794,15 +12932,17 @@ async function exportPDF(annotations) {
         const img = new Image();
         img.src = dataUrl;
         await new Promise((res) => (img.onload = res));
-        // Draw on canvas for overlay
+        const dpr = window.devicePixelRatio || 1;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
         const canvas = document.createElement("canvas");
-        canvas.width = window.innerWidth;
-        canvas.height = window.innerHeight;
+        canvas.width = Math.round(vw * dpr);
+        canvas.height = Math.round(vh * dpr);
         const ctx = canvas.getContext("2d");
-        const scale = Math.min(window.innerWidth / img.naturalWidth, window.innerHeight / img.naturalHeight);
-        ctx.drawImage(img, 0, 0, img.naturalWidth * scale, img.naturalHeight * scale);
-        drawAnnotationsOnCanvas(ctx, annotations);
-        pdf.addImage(canvas.toDataURL("image/png"), "PNG", 0, 0, window.innerWidth, window.innerHeight);
+        ctx.scale(dpr, dpr);
+        ctx.drawImage(img, 0, 0, vw, vh);
+        drawAnnotationsOnCanvas(ctx, annotations, window.scrollX, window.scrollY);
+        pdf.addImage(canvas.toDataURL("image/png"), "PNG", 0, 0, vw, vh);
     }
     // Page 2: issues list
     pdf.addPage();
@@ -12818,8 +12958,9 @@ async function exportPDF(annotations) {
     pdf.setTextColor(107, 114, 128);
     pdf.text(`Page: ${window.location.href}`, 40, y + 10);
     pdf.text(`Generated: ${new Date().toLocaleString()}`, 40, y + 22);
-    pdf.text(`Total annotations: ${annotations.length}`, 40, y + 34);
-    y += 50;
+    pdf.text(`Viewport: ${window.innerWidth} × ${window.innerHeight}`, 40, y + 34);
+    pdf.text(`Total annotations: ${annotations.length}`, 40, y + 46);
+    y += 62;
     if (annotations.length === 0) {
         pdf.setFontSize(12);
         pdf.setTextColor(107, 114, 128);
@@ -12831,6 +12972,11 @@ async function exportPDF(annotations) {
             improvement: [34, 197, 94],
             question: [234, 179, 8],
         };
+        const severityColors = {
+            critical: [239, 68, 68],
+            major: [249, 115, 22],
+            minor: [234, 179, 8],
+        };
         annotations.forEach((ann, i) => {
             if (y > pdf.internal.pageSize.getHeight() - 60) {
                 pdf.addPage();
@@ -12838,24 +12984,33 @@ async function exportPDF(annotations) {
                 pdf.rect(0, 0, pageW, pdf.internal.pageSize.getHeight(), "F");
                 y = 40;
             }
-            const tc = typeColors[ann.type] ?? [99, 179, 255];
-            pdf.setFillColor(tc[0], tc[1], tc[2]);
-            pdf.roundedRect(40, y - 6, 60, 14, 3, 3, "F");
-            pdf.setFontSize(9);
-            pdf.setTextColor(255, 255, 255);
-            pdf.text(ann.type.toUpperCase(), 70, y + 4, { align: "center" });
+            // Numbered badge (matches on-image pins)
+            const badge = (ann.severity && severityColors[ann.severity]) ||
+                (ann.type && typeColors[ann.type]) ||
+                [37, 99, 235];
+            pdf.setFillColor(badge[0], badge[1], badge[2]);
+            pdf.circle(50, y, 9, "F");
             pdf.setFontSize(10);
+            pdf.setTextColor(255, 255, 255);
+            pdf.text(String(i + 1), 50, y + 3.5, { align: "center" });
+            // Type / severity tags
+            pdf.setFontSize(9);
             pdf.setTextColor(209, 213, 219);
-            const toolLabel = `[${ann.tool}] ${i + 1}`;
-            pdf.text(toolLabel, 110, y + 4);
-            y += 18;
+            const tags = [];
+            if (ann.type)
+                tags.push(ann.type.toUpperCase());
+            if (ann.severity)
+                tags.push(ann.severity.toUpperCase());
+            tags.push(ann.tool);
+            pdf.text(tags.join(" · "), 68, y + 3.5);
+            y += 16;
             pdf.setFontSize(10);
             pdf.setTextColor(249, 250, 251);
             const comment = ann.comment || "(no comment)";
-            const lines = pdf.splitTextToSize(comment, pageW - 80);
-            pdf.text(lines, 50, y);
+            const lines = pdf.splitTextToSize(comment, pageW - 100);
+            pdf.text(lines, 68, y);
             y += lines.length * 12 + 8;
-            pdf.setDrawColor(255, 255, 255, 0.1);
+            pdf.setDrawColor(60, 70, 90);
             pdf.line(40, y, pageW - 40, y);
             y += 12;
         });
@@ -12869,68 +13024,114 @@ function captureScreenshot() {
         });
     });
 }
-function drawAnnotationsOnCanvas(ctx, annotations) {
+function drawAnnotationsOnCanvas(ctx, annotations, offsetX = 0, offsetY = 0) {
     const typeColors = { bug: "#ef4444", improvement: "#22c55e", question: "#eab308" };
-    for (const ann of annotations) {
+    const severityColors = { critical: "#ef4444", major: "#f97316", minor: "#eab308" };
+    // Match the on-screen "show number pins" preference.
+    const showPins = (() => {
+        try {
+            return localStorage.getItem("qa-show-pins") !== "false";
+        }
+        catch {
+            return true;
+        }
+    })();
+    annotations.forEach((ann, index) => {
+        // Convert document coords → viewport coords for this capture.
+        const ox = offsetX;
+        const oy = offsetY;
+        const strokeColor = ann.strokeColor || ann.color;
+        const fillColor = ann.fillColor !== undefined && ann.fillColor !== "transparent"
+            ? ann.fillColor
+            : (ann.fillColor === "transparent" ? null : (ann.color + "33"));
+        const strokeStyle = ann.strokeStyle || "solid";
         ctx.save();
-        ctx.strokeStyle = ann.color;
+        ctx.strokeStyle = strokeColor;
         ctx.lineWidth = 2.5;
-        ctx.setLineDash([]);
+        ctx.setLineDash(strokeStyle === "dashed" ? [8, 4] : strokeStyle === "dotted" ? [2, 4] : []);
         ctx.globalAlpha = 0.9;
+        let pinX = 0;
+        let pinY = 0;
         switch (ann.tool) {
             case "rect":
                 if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
-                    ctx.fillStyle = ann.color + "33";
-                    ctx.fillRect(ann.x, ann.y, ann.width, ann.height);
-                    ctx.strokeRect(ann.x, ann.y, ann.width, ann.height);
+                    const x = ann.x - ox, yy = ann.y - oy;
+                    if (fillColor) {
+                        ctx.fillStyle = fillColor;
+                        ctx.fillRect(x, yy, ann.width, ann.height);
+                    }
+                    ctx.strokeRect(x, yy, ann.width, ann.height);
+                    pinX = x;
+                    pinY = yy;
                 }
                 break;
             case "circle":
                 if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
+                    const x = ann.x - ox, yy = ann.y - oy;
                     ctx.beginPath();
-                    ctx.ellipse(ann.x + ann.width / 2, ann.y + ann.height / 2, ann.width / 2, ann.height / 2, 0, 0, Math.PI * 2);
-                    ctx.fillStyle = ann.color + "33";
-                    ctx.fill();
+                    ctx.ellipse(x + ann.width / 2, yy + ann.height / 2, ann.width / 2, ann.height / 2, 0, 0, Math.PI * 2);
+                    if (fillColor) {
+                        ctx.fillStyle = fillColor;
+                        ctx.fill();
+                    }
                     ctx.stroke();
+                    pinX = x;
+                    pinY = yy;
                 }
                 break;
             case "arrow":
                 if (ann.x1 !== undefined && ann.y1 !== undefined && ann.x2 !== undefined && ann.y2 !== undefined) {
-                    const angle = Math.atan2(ann.y2 - ann.y1, ann.x2 - ann.x1);
+                    const x1 = ann.x1 - ox, y1 = ann.y1 - oy, x2 = ann.x2 - ox, y2 = ann.y2 - oy;
+                    const angle = Math.atan2(y2 - y1, x2 - x1);
                     const hl = 14;
                     ctx.beginPath();
-                    ctx.moveTo(ann.x1, ann.y1);
-                    ctx.lineTo(ann.x2, ann.y2);
-                    ctx.moveTo(ann.x2, ann.y2);
-                    ctx.lineTo(ann.x2 - hl * Math.cos(angle - Math.PI / 6), ann.y2 - hl * Math.sin(angle - Math.PI / 6));
-                    ctx.moveTo(ann.x2, ann.y2);
-                    ctx.lineTo(ann.x2 - hl * Math.cos(angle + Math.PI / 6), ann.y2 - hl * Math.sin(angle + Math.PI / 6));
+                    ctx.moveTo(x1, y1);
+                    ctx.lineTo(x2, y2);
+                    ctx.moveTo(x2, y2);
+                    ctx.lineTo(x2 - hl * Math.cos(angle - Math.PI / 6), y2 - hl * Math.sin(angle - Math.PI / 6));
+                    ctx.moveTo(x2, y2);
+                    ctx.lineTo(x2 - hl * Math.cos(angle + Math.PI / 6), y2 - hl * Math.sin(angle + Math.PI / 6));
                     ctx.stroke();
+                    pinX = x1;
+                    pinY = y1;
                 }
                 break;
             case "freehand":
                 if (ann.points && ann.points.length > 1) {
                     ctx.beginPath();
-                    ctx.moveTo(ann.points[0].x, ann.points[0].y);
-                    ann.points.forEach((p) => ctx.lineTo(p.x, p.y));
+                    ctx.moveTo(ann.points[0].x - ox, ann.points[0].y - oy);
+                    ann.points.forEach((p) => ctx.lineTo(p.x - ox, p.y - oy));
                     ctx.stroke();
+                    pinX = ann.points[0].x - ox;
+                    pinY = ann.points[0].y - oy;
                 }
                 break;
         }
-        // Type badge
-        const labelColor = typeColors[ann.type] ?? "#63b3ff";
-        ctx.fillStyle = labelColor + "dd";
-        const lx = (ann.x ?? ann.x1 ?? ann.points?.[0]?.x ?? 0);
-        const ly = (ann.y ?? ann.y1 ?? ann.points?.[0]?.y ?? 0) - 4;
-        ctx.font = "bold 10px Arial";
-        const tw = ctx.measureText(ann.type.toUpperCase()).width + 10;
-        ctx.beginPath();
-        ctx.roundRect(lx, ly - 14, tw, 14, 3);
-        ctx.fill();
-        ctx.fillStyle = "#fff";
-        ctx.fillText(ann.type.toUpperCase(), lx + 5, ly - 3);
+        // Numbered pin badge (matches the panel + PDF list)
+        if (showPins) {
+            const badgeColor = (ann.severity && severityColors[ann.severity]) ||
+                (ann.type && typeColors[ann.type]) ||
+                strokeColor || "#2563eb";
+            const r = 10;
+            const cx = pinX + r;
+            const cy = pinY - r - 2;
+            ctx.setLineDash([]);
+            ctx.globalAlpha = 1;
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, 0, Math.PI * 2);
+            ctx.fillStyle = badgeColor;
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "bold 11px Arial";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(String(index + 1), cx, cy + 0.5);
+        }
         ctx.restore();
-    }
+    });
 }
 
 
@@ -12964,11 +13165,12 @@ class Inspector {
         this.onClick = (e) => {
             if (!this.active)
                 return;
-            e.preventDefault();
-            e.stopPropagation();
             const target = document.elementFromPoint(e.clientX, e.clientY);
+            // Let clicks on our own toolbar / popover pass through so tools stay switchable.
             if (!target || target.closest("#qa-tool-root"))
                 return;
+            e.preventDefault();
+            e.stopPropagation();
             const info = this.getInfo(target);
             if (this.onInspect)
                 this.onInspect(info);
@@ -13116,11 +13318,12 @@ class MeasureTool {
         this.onClick = (e) => {
             if (!this.active)
                 return;
-            e.preventDefault();
-            e.stopPropagation();
             const target = document.elementFromPoint(e.clientX, e.clientY);
+            // Let clicks on our own toolbar / popover pass through so tools stay switchable.
             if (!target || target.closest("#qa-tool-root"))
                 return;
+            e.preventDefault();
+            e.stopPropagation();
             if (this.phase === "pick-first") {
                 this.startEl = target;
                 this.startRect = target.getBoundingClientRect();
@@ -13134,9 +13337,24 @@ class MeasureTool {
                 const endRect = target.getBoundingClientRect();
                 if (this.startRect) {
                     const result = this.computeDistance(this.startRect, endRect);
-                    alert(`Distance: ${result.distance}px\nΔX: ${result.dx}px  ΔY: ${result.dy}px`);
+                    // Non-blocking result toast (replaces alert) that lingers briefly.
+                    this.tooltip.textContent = `${result.distance}px  ·  Δx ${result.dx}  Δy ${result.dy}`;
+                    this.tooltip.style.display = "block";
+                    this.tooltip.style.left = e.clientX + 14 + "px";
+                    this.tooltip.style.top = e.clientY + 14 + "px";
+                    const keep = this.tooltip;
+                    window.setTimeout(() => {
+                        if (keep.textContent?.startsWith(`${result.distance}px`))
+                            keep.style.display = "none";
+                    }, 2200);
                 }
-                this.clear();
+                // Reset for the next measurement but keep the result toast visible.
+                this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                this.highlight1.style.display = "none";
+                this.highlight2.style.display = "none";
+                this.startEl = null;
+                this.startRect = null;
+                this.phase = "pick-first";
             }
         };
         this.canvas = document.createElement("canvas");
@@ -13233,6 +13451,485 @@ exports.MeasureTool = MeasureTool;
 
 /***/ },
 
+/***/ 1621
+(__unused_webpack_module, exports) {
+
+
+// Live style editor — click a component and tweak its styles in the browser
+// to sanity-check UX changes without touching source. Also supports copying a
+// component's full style (class + inline + matched CSS incl. states) onto
+// another one, so you can e.g. make one button look exactly like another.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.StyleEditor = void 0;
+// Visual properties copied on paste. Layout props (width/height/display/position)
+// are deliberately excluded so pasting can't break the target's layout.
+const APPEARANCE_PROPS = [
+    "color", "background-color", "background-image", "background-size",
+    "background-position", "background-repeat", "background-origin", "background-clip",
+    "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+    "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+    "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+    "border-top-left-radius", "border-top-right-radius",
+    "border-bottom-left-radius", "border-bottom-right-radius",
+    "box-shadow", "outline", "outline-offset", "text-shadow",
+    "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "font-family", "font-size", "font-weight", "font-style",
+    "line-height", "letter-spacing", "text-transform", "text-align", "text-decoration",
+    "cursor", "opacity", "transition",
+];
+// Color properties get a native color picker; box properties get a text field.
+const COLOR_PROPS = [
+    { label: "Background", css: "backgroundColor" },
+    { label: "Text", css: "color" },
+    { label: "Border", css: "borderColor" },
+];
+const TEXT_PROPS = [
+    { label: "Border", css: "border", placeholder: "2px solid #333" },
+    { label: "Radius", css: "borderRadius", placeholder: "8px" },
+    { label: "Shadow", css: "boxShadow", placeholder: "0 2px 6px rgba(0,0,0,.2)" },
+    { label: "Outline", css: "outline", placeholder: "2px solid #38f" },
+];
+class StyleEditor {
+    constructor() {
+        this.active = false;
+        this.target = null;
+        this.snapshots = new Map();
+        this.copied = null;
+        this.mode = "edit";
+        this.pasteCounter = 0;
+        this.justPasted = false;
+        this.onMove = (e) => {
+            if (!this.active)
+                return;
+            // In paste mode keep tracking the cursor so you can pick a target.
+            if (this.target && this.mode === "edit")
+                return;
+            const raw = document.elementFromPoint(e.clientX, e.clientY);
+            if (!raw || raw.closest("#qa-tool-root"))
+                return;
+            // Highlight the real component, unless Alt is held (exact element).
+            this.frame(e.altKey ? raw : this.resolveComponent(raw));
+        };
+        this.onClick = (e) => {
+            if (!this.active)
+                return;
+            const raw = document.elementFromPoint(e.clientX, e.clientY);
+            // Clicks on our own panel pass through so its inputs/buttons work.
+            if (!raw || raw.closest("#qa-tool-root"))
+                return;
+            e.preventDefault();
+            e.stopPropagation();
+            // Alt-click bypasses smart selection to grab the exact element clicked.
+            const el = e.altKey ? raw : this.resolveComponent(raw);
+            if (this.mode === "paste" && this.copied) {
+                this.pasteOnto(el);
+                this.mode = "edit";
+                this.justPasted = true;
+                this.selectTarget(el, e.clientX, e.clientY);
+                return;
+            }
+            this.selectTarget(el, e.clientX, e.clientY);
+        };
+        this.highlight = document.createElement("div");
+        this.highlight.className = "qa-inspect-highlight qa-edit-highlight";
+        this.highlight.style.display = "none";
+        this.mount(this.highlight);
+        this.panel = document.createElement("div");
+        this.panel.id = "qa-edit-panel";
+        this.panel.style.display = "none";
+        this.mount(this.panel);
+        // Holds injected :hover/:focus/:active rules for pasted components.
+        this.stateStyleEl = document.createElement("style");
+        this.stateStyleEl.id = "qa-edit-state-styles";
+        document.head.appendChild(this.stateStyleEl);
+    }
+    mount(el) {
+        (document.getElementById("qa-tool-root") || document.body).appendChild(el);
+    }
+    enable() {
+        this.active = true;
+        this.mode = "edit";
+        document.addEventListener("mousemove", this.onMove, true);
+        document.addEventListener("click", this.onClick, true);
+    }
+    disable() {
+        this.active = false;
+        this.mode = "edit";
+        document.removeEventListener("mousemove", this.onMove, true);
+        document.removeEventListener("click", this.onClick, true);
+        this.highlight.style.display = "none";
+        this.panel.style.display = "none";
+        this.target = null;
+    }
+    // Resolve the clicked node to the "component" a designer means: the nearest
+    // interactive ancestor (button/link/etc.), or failing that the nearest
+    // ancestor that actually paints a box (background or border). This keeps
+    // copy/paste anchored to the styled element, not an inner text span or icon.
+    resolveComponent(el) {
+        const INTERACTIVE = 'button, a[href], [role="button"], input, select, label, ' +
+            '[class*="btn"], [class*="Btn"], [class*="button"], [class*="Button"], [class*="chip"], [class*="Chip"]';
+        const hit = el.closest(INTERACTIVE);
+        // Only promote to an interactive ancestor when it's close by (a few levels),
+        // so we grab the real button without ever selecting a huge page container.
+        if (hit && hit !== document.body && hit !== document.documentElement) {
+            let depth = 0;
+            let cur = el;
+            while (cur && cur !== hit && depth < 4) {
+                cur = cur.parentElement;
+                depth++;
+            }
+            if (cur === hit)
+                return hit;
+        }
+        // Otherwise keep the exact element the user clicked (use ⤴ to widen).
+        return el;
+    }
+    frame(el) {
+        const rect = el.getBoundingClientRect();
+        this.highlight.style.display = "block";
+        this.highlight.style.left = rect.left + "px";
+        this.highlight.style.top = rect.top + "px";
+        this.highlight.style.width = rect.width + "px";
+        this.highlight.style.height = rect.height + "px";
+    }
+    selectTarget(el, mx, my) {
+        this.target = el;
+        this.frame(el);
+        this.renderPanel(mx, my);
+    }
+    labelFor(el) {
+        const cls = typeof el.className === "string" ? el.className.split(" ").filter(Boolean)[0] : "";
+        return el.tagName.toLowerCase() + (el.id ? `#${el.id}` : cls ? `.${cls}` : "");
+    }
+    toHex(color) {
+        const m = color.match(/rgba?\(([^)]+)\)/);
+        if (!m)
+            return "#000000";
+        const [r, g, b] = m[1].split(",").map((v) => parseInt(v.trim(), 10));
+        const h = (n) => Math.max(0, Math.min(255, n || 0)).toString(16).padStart(2, "0");
+        return `#${h(r)}${h(g)}${h(b)}`;
+    }
+    // Snapshot an element's own inline style + class the first time we touch it,
+    // so Reset restores exactly what was there.
+    ensureSnapshot(el) {
+        if (!this.snapshots.has(el)) {
+            this.snapshots.set(el, {
+                cssText: el.style.cssText,
+                className: el.getAttribute("class"),
+            });
+        }
+    }
+    applyStyle(css, value) {
+        if (!this.target)
+            return;
+        const el = this.target;
+        this.ensureSnapshot(el);
+        el.style[css] = value;
+        if (css === "borderColor") {
+            const cs = getComputedStyle(el);
+            if (cs.borderStyle === "none" || parseFloat(cs.borderWidth) === 0) {
+                el.style.borderStyle = "solid";
+                el.style.borderWidth = "2px";
+            }
+        }
+    }
+    resetTarget() {
+        if (!this.target)
+            return;
+        const snap = this.snapshots.get(this.target);
+        if (!snap)
+            return;
+        this.target.style.cssText = snap.cssText;
+        if (snap.className === null)
+            this.target.removeAttribute("class");
+        else
+            this.target.setAttribute("class", snap.className);
+        this.snapshots.delete(this.target);
+    }
+    // Collect every CSS rule whose selector (stripped of state pseudo-classes)
+    // matches the element — so :hover/:focus/:active rules come along too.
+    extractMatchedCss(el) {
+        const out = [];
+        const seen = new Set();
+        for (const sheet of Array.from(document.styleSheets)) {
+            let rules = null;
+            try {
+                rules = sheet.cssRules;
+            }
+            catch {
+                continue;
+            } // cross-origin
+            if (!rules)
+                continue;
+            for (const rule of Array.from(rules)) {
+                if (!(rule instanceof CSSStyleRule))
+                    continue;
+                const selectors = rule.selectorText.split(",").map((s) => s.trim());
+                for (const sel of selectors) {
+                    const base = sel
+                        .replace(/:(hover|focus|active|focus-visible|focus-within|visited|disabled)\b/g, "")
+                        .replace(/::[a-z-]+/g, "")
+                        .trim();
+                    if (!base)
+                        continue;
+                    try {
+                        if (el.matches(base) && !seen.has(rule.cssText)) {
+                            seen.add(rule.cssText);
+                            out.push(rule.cssText);
+                            break;
+                        }
+                    }
+                    catch { /* invalid selector */ }
+                }
+            }
+        }
+        return out.join("\n\n");
+    }
+    // Snapshot the source's computed appearance (the resolved base look) so paste
+    // is reliable regardless of the target's DOM context or CSS specificity.
+    getComputedAppearance(el) {
+        const cs = getComputedStyle(el);
+        const out = [];
+        for (const prop of APPEARANCE_PROPS) {
+            const v = cs.getPropertyValue(prop);
+            if (v && v !== "none" && v !== "normal" && v !== "auto")
+                out.push([prop, v]);
+        }
+        return out;
+    }
+    // Collect declarations from rules that target this element in a hover/focus/
+    // active state, so those states can be re-created on the paste target.
+    extractStateRules(el) {
+        const res = [];
+        for (const sheet of Array.from(document.styleSheets)) {
+            let rules = null;
+            try {
+                rules = sheet.cssRules;
+            }
+            catch {
+                continue;
+            }
+            if (!rules)
+                continue;
+            for (const rule of Array.from(rules)) {
+                if (!(rule instanceof CSSStyleRule))
+                    continue;
+                for (const sel of rule.selectorText.split(",").map((s) => s.trim())) {
+                    const m = sel.match(/:(hover|focus|active|focus-visible)/);
+                    if (!m)
+                        continue;
+                    const base = sel
+                        .replace(/:(hover|focus|active|focus-visible|focus-within|visited|disabled)\b/g, "")
+                        .replace(/::[a-z-]+/g, "")
+                        .trim();
+                    if (!base)
+                        continue;
+                    try {
+                        if (el.matches(base) && rule.style.cssText) {
+                            res.push({ pseudo: ":" + m[1], decls: rule.style.cssText });
+                        }
+                    }
+                    catch { /* invalid selector */ }
+                }
+            }
+        }
+        return res;
+    }
+    copyFromTarget() {
+        if (!this.target)
+            return;
+        this.copied = {
+            appearance: this.getComputedAppearance(this.target),
+            states: this.extractStateRules(this.target),
+            label: this.labelFor(this.target),
+        };
+    }
+    pasteOnto(el) {
+        if (!this.copied)
+            return;
+        this.ensureSnapshot(el);
+        // Base look: apply the source's computed appearance inline. This always
+        // renders, independent of the target's location or CSS specificity.
+        for (const [prop, value] of this.copied.appearance) {
+            el.style.setProperty(prop, value);
+        }
+        // States: inject rescoped :hover/:focus/:active rules under a unique class.
+        // Declarations are forced !important so they win over the inline base above.
+        if (this.copied.states.length) {
+            const cls = `qa-pasted-${++this.pasteCounter}`;
+            el.classList.add(cls);
+            const css = this.copied.states.map(({ pseudo, decls }) => {
+                const important = decls
+                    .split(";")
+                    .map((d) => d.trim())
+                    .filter(Boolean)
+                    .map((d) => (d.includes("!important") ? d : d + " !important"))
+                    .join("; ");
+                return `.${cls}${pseudo} { ${important} }`;
+            }).join("\n");
+            this.stateStyleEl.textContent += "\n" + css;
+        }
+    }
+    renderPanel(mx, my) {
+        const el = this.target;
+        const cs = getComputedStyle(el);
+        const prefill = (css) => {
+            if (css === "border")
+                return `${cs.borderTopWidth} ${cs.borderTopStyle} ${cs.borderTopColor}`;
+            if (css === "outline")
+                return cs.outlineStyle === "none" ? "" : `${cs.outlineWidth} ${cs.outlineStyle} ${cs.outlineColor}`;
+            const v = cs.getPropertyValue(css.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase()));
+            return v === "none" ? "" : v;
+        };
+        const colorRows = COLOR_PROPS.map((p) => {
+            const hex = this.toHex(cs[p.css]);
+            return `
+        <div class="qa-edit-row">
+          <span class="qa-edit-label">${p.label}</span>
+          <input type="color" class="qa-edit-color" data-css="${p.css}" value="${hex}">
+          <input type="text" class="qa-edit-hex" data-css="${p.css}" value="${hex}" spellcheck="false">
+        </div>`;
+        }).join("");
+        const textRows = TEXT_PROPS.map((p) => `
+        <div class="qa-edit-row">
+          <span class="qa-edit-label">${p.label}</span>
+          <input type="text" class="qa-edit-field" data-css="${p.css}" value="${escapeAttr(prefill(p.css))}" placeholder="${p.placeholder}" spellcheck="false">
+        </div>`).join("");
+        const pastedNote = this.justPasted
+            ? `<div class="qa-edit-ok">✓ Style pasted here</div>`
+            : "";
+        this.justPasted = false;
+        this.panel.innerHTML = `
+      <div class="qa-edit-title">🎨 Style editor
+        <span class="qa-edit-sel">${escapeHtml(this.labelFor(el))}</span>
+        <button class="qa-edit-parent" title="Select parent element">⤴</button>
+      </div>
+      <div class="qa-edit-tip">Alt-click a component to pick the exact element</div>
+      ${pastedNote}
+      <div class="qa-edit-section">Colors</div>
+      ${colorRows}
+      <div class="qa-edit-section">Box</div>
+      ${textRows}
+      <div class="qa-edit-section">Copy this style to another component</div>
+      <button class="qa-edit-copy qa-edit-primary">📋 Copy style, then click a target</button>
+      <div class="qa-edit-actions">
+        <button class="qa-edit-copycss">⧉ Copy CSS code</button>
+        <button class="qa-edit-reset">↺ Reset</button>
+      </div>
+    `;
+        // Color pickers
+        this.panel.querySelectorAll(".qa-edit-color").forEach((input) => {
+            input.addEventListener("input", () => {
+                const css = input.dataset.css;
+                this.applyStyle(css, input.value);
+                const hex = this.panel.querySelector(`.qa-edit-hex[data-css="${css}"]`);
+                if (hex)
+                    hex.value = input.value;
+            });
+        });
+        this.panel.querySelectorAll(".qa-edit-hex").forEach((input) => {
+            input.addEventListener("change", () => {
+                const css = input.dataset.css;
+                this.applyStyle(css, input.value.trim());
+                const sw = this.panel.querySelector(`.qa-edit-color[data-css="${css}"]`);
+                if (sw && /^#[0-9a-f]{6}$/i.test(input.value.trim()))
+                    sw.value = input.value.trim();
+            });
+        });
+        // Free-text box fields
+        this.panel.querySelectorAll(".qa-edit-field").forEach((input) => {
+            input.addEventListener("change", () => {
+                this.applyStyle(input.dataset.css, input.value.trim());
+            });
+        });
+        const stop = (ev) => { ev.preventDefault(); ev.stopPropagation(); };
+        // Climb to the parent element to widen the selection.
+        this.panel.querySelector(".qa-edit-parent")?.addEventListener("click", (ev) => {
+            stop(ev);
+            const p = this.target?.parentElement;
+            if (p && p !== document.body && p !== document.documentElement) {
+                this.selectTarget(p, parseInt(this.panel.style.left) || mx, parseInt(this.panel.style.top) || my);
+            }
+        });
+        // Copy → immediately arm paste mode so the next click applies it.
+        this.panel.querySelector(".qa-edit-copy")?.addEventListener("click", (ev) => {
+            stop(ev);
+            this.copyFromTarget();
+            this.mode = "paste";
+            this.target = null;
+            this.renderArmed(mx, my);
+        });
+        this.panel.querySelector(".qa-edit-copycss")?.addEventListener("click", async (ev) => {
+            stop(ev);
+            const btn = ev.currentTarget;
+            const css = this.extractMatchedCss(el) || "/* no matching CSS rules found */";
+            try {
+                await navigator.clipboard.writeText(css);
+                btn.textContent = "✓ CSS copied";
+            }
+            catch {
+                btn.textContent = "Copy failed";
+            }
+            window.setTimeout(() => { if (btn.isConnected)
+                btn.textContent = "Copy CSS (+states)"; }, 1500);
+        });
+        this.panel.querySelector(".qa-edit-reset")?.addEventListener("click", (ev) => {
+            stop(ev);
+            this.resetTarget();
+            this.renderPanel(parseInt(this.panel.style.left) || mx, parseInt(this.panel.style.top) || my);
+        });
+        this.position(mx, my);
+    }
+    // After copying, this armed banner tells the user exactly what to do next.
+    renderArmed(mx, my) {
+        this.panel.innerHTML = `
+      <div class="qa-edit-title">📋 Style copied</div>
+      <div class="qa-edit-mode">Copied from <b>${this.copied ? escapeHtml(this.copied.label) : ""}</b>.<br>
+        Now <b>click the component</b> you want to apply it to.</div>
+      <div class="qa-edit-actions">
+        <button class="qa-edit-cancel">Cancel</button>
+      </div>
+    `;
+        this.panel.querySelector(".qa-edit-cancel")?.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this.mode = "edit";
+            this.panel.style.display = "none";
+        });
+        this.position(mx, my);
+    }
+    position(mx, my) {
+        this.panel.style.display = "block";
+        this.panel.style.pointerEvents = "auto";
+        const pw = 270;
+        const ph = this.panel.offsetHeight || 320;
+        let tx = mx + 16;
+        let ty = my + 16;
+        if (tx + pw > window.innerWidth - 8)
+            tx = mx - pw - 16;
+        if (ty + ph > window.innerHeight - 8)
+            ty = Math.max(8, window.innerHeight - ph - 8);
+        this.panel.style.left = Math.max(8, tx) + "px";
+        this.panel.style.top = ty + "px";
+    }
+    destroy() {
+        this.disable();
+        this.highlight.remove();
+        this.panel.remove();
+        this.stateStyleEl.remove();
+    }
+}
+exports.StyleEditor = StyleEditor;
+function escapeHtml(str) {
+    return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function escapeAttr(str) {
+    return escapeHtml(str).replace(/"/g, "&quot;");
+}
+
+
+/***/ },
+
 /***/ 8998
 (__unused_webpack_module, exports) {
 
@@ -13252,16 +13949,17 @@ exports.INJECTED_STYLES = `
   left: 16px;
   transform: translateY(-50%);
   z-index: 2147483640;
-  background: #111827;
-  border: 1px solid rgba(255,255,255,0.1);
-  border-radius: 14px;
-  padding: 10px 6px;
+  background: #1c1c1f;
+  border: 1px solid rgba(255,255,255,0.09);
+  border-radius: 18px;
+  padding: 8px 6px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+  align-items: center;
+  gap: 3px;
+  box-shadow: 0 10px 40px rgba(0,0,0,0.55), 0 1px 0 rgba(255,255,255,0.04) inset;
   user-select: none;
-  min-width: 48px;
+  min-width: 52px;
   cursor: move;
   max-height: calc(100vh - 32px);
   overflow-y: auto;
@@ -13290,7 +13988,9 @@ exports.INJECTED_STYLES = `
   left: 50%;
   transform: translateX(-50%);
   flex-direction: row;
-  padding: 6px 10px;
+  align-items: center;
+  padding: 8px 10px;
+  gap: 4px;
   max-height: none;
   max-width: calc(100vw - 32px);
   overflow-x: auto;
@@ -13307,19 +14007,25 @@ exports.INJECTED_STYLES = `
 }
 
 .qa-drag-handle {
-  text-align: center;
-  color: #4b5563;
-  font-size: 10px;
-  letter-spacing: 2px;
-  cursor: move;
-  padding: 2px 0 6px;
-  user-select: none;
+  display: grid;
+  grid-template-columns: repeat(2, 3px);
+  grid-auto-rows: 3px;
+  gap: 4px;
+  cursor: grab;
+  padding: 8px 6px;
   flex-shrink: 0;
 }
+.qa-drag-handle:active { cursor: grabbing; }
+.qa-drag-handle span {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: #6b7280;
+}
+.qa-drag-handle:hover span { background: #9ca3af; }
 
 #qa-toolbar.horizontal .qa-drag-handle {
-  padding: 0 6px 0 2px;
-  writing-mode: horizontal-tb;
+  padding: 6px 8px;
 }
 
 .qa-layout-toggle {
@@ -13337,25 +14043,26 @@ exports.INJECTED_STYLES = `
 }
 
 .qa-toolbar-divider {
+  width: 22px;
   height: 1px;
-  background: rgba(255,255,255,0.08);
-  margin: 4px 4px;
+  background: rgba(255,255,255,0.1);
+  margin: 3px auto;
   flex-shrink: 0;
 }
 
 #qa-toolbar.horizontal .qa-toolbar-divider {
   width: 1px;
-  height: auto;
-  margin: 4px 4px;
+  height: 24px;
+  margin: 0 4px;
 }
 
 .qa-tool-btn {
-  width: 36px;
-  height: 36px;
-  border-radius: 8px;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
   border: 1px solid transparent;
   background: transparent;
-  color: #9ca3af;
+  color: #e4e4e7;
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -13364,24 +14071,25 @@ exports.INJECTED_STYLES = `
   transition: background 0.15s, color 0.15s, border-color 0.15s;
   position: relative;
   padding: 0;
+  flex-shrink: 0;
 }
 
 .qa-tool-btn svg {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   display: block;
   flex-shrink: 0;
 }
 
 .qa-tool-btn:hover {
-  background: rgba(255,255,255,0.08);
-  color: #f9fafb;
+  background: rgba(255,255,255,0.1);
+  color: #ffffff;
 }
 
 .qa-tool-btn.active {
-  background: rgba(99,179,255,0.2);
-  border-color: rgba(99,179,255,0.5);
-  color: #63b3ff;
+  background: rgba(96,165,250,0.22);
+  border-color: rgba(96,165,250,0.55);
+  color: #93c5fd;
 }
 
 .qa-tool-btn .qa-tooltip {
@@ -13404,6 +14112,31 @@ exports.INJECTED_STYLES = `
 
 .qa-tool-btn:hover .qa-tooltip {
   opacity: 1;
+}
+
+/* Live color swatches in the toolbar (fill + stroke) */
+.qa-swatch-btn .qa-swatch-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid rgba(255,255,255,0.35);
+  box-shadow: inset 0 0 0 1px rgba(0,0,0,0.25);
+  display: block;
+  flex-shrink: 0;
+  background: transparent;
+}
+
+/* Stroke reads as a ring so it's distinct from the solid fill swatch */
+.qa-swatch-btn .qa-swatch-dot.qa-swatch-stroke {
+  border-width: 3px;
+  border-style: solid;
+  border-color: #ef4444;
+  background: transparent;
+  box-shadow: none;
+}
+
+.qa-swatch-btn .qa-swatch-dot.qa-swatch-empty {
+  border-color: rgba(255,255,255,0.35);
 }
 
 .qa-color-swatch {
@@ -13693,6 +14426,217 @@ exports.INJECTED_STYLES = `
   border: 1px solid rgba(255,255,255,0.2);
 }
 
+/* ── Typography card ──────────────────────────── */
+#qa-type-card {
+  position: fixed;
+  z-index: 2147483645;
+  background: #111827;
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 10px;
+  padding: 12px;
+  width: 280px;
+  font-size: 11px;
+  color: #d1d5db;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+}
+#qa-type-card .qa-inspect-title {
+  color: #63b3ff;
+  font-weight: 700;
+  font-size: 12px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+  padding-bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.qa-type-pin { margin-left: auto; font-size: 11px; }
+.qa-type-preview {
+  background: #1f2937;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 6px;
+  padding: 10px;
+  margin-bottom: 10px;
+  line-height: 1.3;
+  max-height: 90px;
+  overflow: hidden;
+  word-break: break-word;
+}
+.qa-type-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255,255,255,0.08);
+}
+.qa-type-copy {
+  background: #2563eb;
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.qa-type-copy:hover { background: #3b82f6; }
+.qa-type-hint { color: #6b7280; font-size: 10px; }
+.qa-type-hint-hover { margin-top: 8px; text-align: center; }
+
+/* ── Color editor panel ───────────────────────── */
+#qa-edit-panel {
+  position: fixed;
+  z-index: 2147483645;
+  background: #111827;
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 10px;
+  padding: 12px;
+  width: 260px;
+  font-size: 11px;
+  color: #d1d5db;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+}
+.qa-edit-title {
+  color: #63b3ff;
+  font-weight: 700;
+  font-size: 12px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+  padding-bottom: 6px;
+}
+.qa-edit-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.qa-edit-sel {
+  flex: 1;
+  min-width: 0;
+  color: #9ca3af;
+  font-weight: 400;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qa-edit-parent {
+  flex: 0 0 auto;
+  background: #1f2937;
+  border: 1px solid rgba(255,255,255,0.15);
+  color: #d1d5db;
+  border-radius: 5px;
+  width: 22px;
+  height: 20px;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.qa-edit-parent:hover { background: #374151; }
+.qa-edit-tip {
+  color: #6b7280;
+  font-size: 9px;
+  margin: 4px 0 6px;
+}
+.qa-edit-section {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: #6b7280;
+  margin: 10px 0 6px;
+}
+.qa-edit-mode {
+  background: rgba(37,99,235,.15);
+  border: 1px solid rgba(59,130,246,.4);
+  color: #93c5fd;
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  font-size: 10px;
+}
+.qa-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.qa-edit-field {
+  flex: 1;
+  min-width: 0;
+  background: #1f2937;
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 5px;
+  color: #f9fafb;
+  font-size: 11px;
+  font-family: ui-monospace, monospace;
+  padding: 4px 6px;
+}
+.qa-edit-label { flex: 0 0 70px; color: #9ca3af; }
+.qa-edit-color {
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid rgba(255,255,255,0.15);
+  border-radius: 5px;
+  background: none;
+  cursor: pointer;
+}
+.qa-edit-hex {
+  flex: 1;
+  min-width: 0;
+  background: #1f2937;
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 5px;
+  color: #f9fafb;
+  font-size: 11px;
+  font-family: ui-monospace, monospace;
+  padding: 4px 6px;
+}
+.qa-edit-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.qa-edit-actions:first-of-type { padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.08); }
+.qa-edit-actions button {
+  flex: 1;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.qa-edit-primary {
+  width: 100%;
+  border: none;
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  background: #2563eb;
+  color: #fff;
+}
+.qa-edit-primary:hover { background: #3b82f6; }
+.qa-edit-ok {
+  background: rgba(5,150,105,.18);
+  border: 1px solid rgba(16,185,129,.5);
+  color: #6ee7b7;
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.qa-edit-reset, .qa-edit-cancel { background: #374151; color: #f9fafb; }
+.qa-edit-reset:hover, .qa-edit-cancel:hover { background: #4b5563; }
+.qa-edit-copy, .qa-edit-paste { background: #2563eb; color: #fff; }
+.qa-edit-copy:hover, .qa-edit-paste:hover { background: #3b82f6; }
+.qa-edit-copycss { background: #059669; color: #fff; }
+.qa-edit-copycss:hover { background: #10b981; }
+.qa-edit-pick { background: #2563eb; color: #fff; }
+.qa-edit-pick:hover { background: #3b82f6; }
+
 /* ── Color picker magnifier ───────────────────── */
 #qa-color-magnifier {
   position: fixed;
@@ -13943,7 +14887,388 @@ exports.INJECTED_STYLES = `
   background: rgba(99,179,255,0.08);
   transition: all 0.05s;
 }
+
+/* ── Toolbar: collapsed, disabled, dim, confirm ─── */
+#qa-toolbar.qa-collapsed {
+  padding: 6px;
+  gap: 2px;
+  min-width: 0;
+}
+.qa-tool-btn.qa-disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.qa-tool-btn.qa-disabled:hover {
+  background: transparent;
+  color: #9ca3af;
+}
+.qa-tool-btn.qa-dim { opacity: 0.55; }
+.qa-tool-btn.qa-confirm {
+  background: rgba(239,68,68,0.25);
+  border-color: rgba(239,68,68,0.5);
+  color: #fca5a5;
+}
+.qa-collapse-toggle { flex-shrink: 0; }
+
+/* ── Style popover ─────────────────────────────── */
+#qa-style-popover {
+  position: fixed;
+  z-index: 2147483642;
+  background: #111827;
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 12px;
+  padding: 12px;
+  width: 168px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+}
+#qa-style-popover .qa-style-label {
+  text-align: left;
+  margin-bottom: 6px;
+}
+#qa-style-popover .qa-style-swatches {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  margin-bottom: 0;
+  gap: 5px;
+}
+#qa-style-popover .qa-small-swatch { width: 16px; height: 16px; }
+
+/* ── Overflow menu ─────────────────────────────── */
+#qa-overflow-menu {
+  position: fixed;
+  z-index: 2147483643;
+  background: #1c1c1f;
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 12px;
+  padding: 6px;
+  width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+}
+.qa-overflow-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s, color 0.12s;
+}
+.qa-overflow-row:hover { background: rgba(255,255,255,0.08); color: #fff; }
+.qa-overflow-row.qa-danger:hover { background: rgba(239,68,68,0.18); color: #fca5a5; }
+.qa-overflow-ic {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: #9ca3af;
+}
+.qa-overflow-row:hover .qa-overflow-ic { color: inherit; }
+.qa-overflow-ic svg { width: 16px; height: 16px; }
+
+/* ── Panel: numbered list + severity + edit ─────── */
+.qa-annotation-item.qa-active {
+  border-color: rgba(99,179,255,0.6);
+  background: rgba(99,179,255,0.1);
+}
+.qa-item-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.qa-item-sev {
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 99px;
+}
+.qa-sev-critical { background: rgba(239,68,68,0.2); color: #fca5a5; }
+.qa-sev-major    { background: rgba(249,115,22,0.2); color: #fdba74; }
+.qa-sev-minor    { background: rgba(234,179,8,0.18); color: #fde047; }
+
+.qa-item-buttons {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.qa-annotation-item:hover .qa-item-buttons { opacity: 1; }
+.qa-item-edit, .qa-item-delete {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: none;
+  background: rgba(255,255,255,0.06);
+  color: #9ca3af;
+  font-size: 11px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: static;
+  opacity: 1;
+}
+.qa-item-edit:hover { background: rgba(99,179,255,0.2); color: #93c5fd; }
+.qa-item-delete:hover { background: rgba(239,68,68,0.2); color: #fca5a5; }
+
+/* ── Dialog: severity row ──────────────────────── */
+.qa-sev-label {
+  font-size: 9px;
+  color: #9ca3af;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 6px;
+}
+.qa-sev-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  margin-bottom: 10px;
+}
+.qa-sev-btn {
+  padding: 5px 0;
+  border-radius: 6px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: rgba(255,255,255,0.05);
+  color: #9ca3af;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.qa-sev-btn:hover { background: rgba(255,255,255,0.1); color: #f9fafb; }
+.qa-sev-btn.active {
+  background: rgba(99,179,255,0.2);
+  border-color: #63b3ff;
+  color: #93c5fd;
+}
 `;
+
+
+/***/ },
+
+/***/ 2077
+(__unused_webpack_module, exports) {
+
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.Typography = void 0;
+// Maps numeric font-weight → human-readable name.
+const WEIGHT_NAMES = {
+    "100": "Thin",
+    "200": "Extra Light",
+    "300": "Light",
+    "400": "Regular",
+    "500": "Medium",
+    "600": "Semibold",
+    "700": "Bold",
+    "800": "Extra Bold",
+    "900": "Black",
+};
+class Typography {
+    constructor() {
+        this.active = false;
+        this.pinned = false;
+        this.onMove = (e) => {
+            if (!this.active || this.pinned)
+                return;
+            const target = document.elementFromPoint(e.clientX, e.clientY);
+            if (!target || target.closest("#qa-tool-root"))
+                return;
+            const el = this.resolveTextElement(target);
+            const rect = el.getBoundingClientRect();
+            this.highlight.style.display = "block";
+            this.highlight.style.left = rect.left + "px";
+            this.highlight.style.top = rect.top + "px";
+            this.highlight.style.width = rect.width + "px";
+            this.highlight.style.height = rect.height + "px";
+            this.renderCard(this.getInfo(el), e.clientX, e.clientY, false);
+        };
+        this.onClick = (e) => {
+            if (!this.active)
+                return;
+            const target = document.elementFromPoint(e.clientX, e.clientY);
+            // Clicks on our own card (e.g. the Copy button) pass through untouched.
+            if (!target || target.closest("#qa-tool-root"))
+                return;
+            e.preventDefault();
+            e.stopPropagation();
+            const el = this.resolveTextElement(target);
+            this.pinned = true;
+            this.renderCard(this.getInfo(el), e.clientX, e.clientY, true);
+        };
+        this.highlight = document.createElement("div");
+        this.highlight.className = "qa-inspect-highlight qa-type-highlight";
+        this.highlight.style.display = "none";
+        this.mount(this.highlight);
+        this.card = document.createElement("div");
+        this.card.id = "qa-type-card";
+        this.card.style.display = "none";
+        this.mount(this.card);
+    }
+    // Append inside the tool root when possible so click guards (#qa-tool-root)
+    // treat the card as our own UI and let its buttons work.
+    mount(el) {
+        (document.getElementById("qa-tool-root") || document.body).appendChild(el);
+    }
+    enable() {
+        this.active = true;
+        this.pinned = false;
+        document.addEventListener("mousemove", this.onMove, true);
+        document.addEventListener("click", this.onClick, true);
+    }
+    disable() {
+        this.active = false;
+        this.pinned = false;
+        document.removeEventListener("mousemove", this.onMove, true);
+        document.removeEventListener("click", this.onClick, true);
+        this.highlight.style.display = "none";
+        this.card.style.display = "none";
+    }
+    // If the hovered element has no direct text, drill into the nearest child
+    // that actually renders text so we report the real type styles.
+    resolveTextElement(el) {
+        const hasOwnText = Array.from(el.childNodes).some((n) => n.nodeType === Node.TEXT_NODE && (n.textContent || "").trim().length > 0);
+        if (hasOwnText)
+            return el;
+        const child = el.querySelector("*");
+        if (child && (child.textContent || "").trim().length > 0) {
+            const inner = Array.from(child.childNodes).some((n) => n.nodeType === Node.TEXT_NODE && (n.textContent || "").trim().length > 0);
+            if (inner)
+                return child;
+        }
+        return el;
+    }
+    getInfo(el) {
+        const cs = window.getComputedStyle(el);
+        const rootPx = parseFloat(window.getComputedStyle(document.documentElement).fontSize) || 16;
+        const sizePx = parseFloat(cs.fontSize) || 0;
+        const stack = cs.fontFamily;
+        const family = stack.split(",")[0].replace(/['"]/g, "").trim();
+        const sample = (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60) || family;
+        return {
+            tagName: el.tagName.toLowerCase(),
+            sample,
+            fontFamily: family,
+            fontStack: stack,
+            fontSizePx: Math.round(sizePx * 100) / 100 + "px",
+            fontSizeRem: rootPx ? Math.round((sizePx / rootPx) * 1000) / 1000 + "rem" : "—",
+            fontWeight: cs.fontWeight,
+            fontWeightName: WEIGHT_NAMES[cs.fontWeight] || "",
+            fontStyle: cs.fontStyle,
+            lineHeight: cs.lineHeight === "normal" ? "normal" : Math.round(parseFloat(cs.lineHeight) * 100) / 100 + "px",
+            letterSpacing: cs.letterSpacing === "normal" ? "normal" : cs.letterSpacing,
+            textTransform: cs.textTransform,
+            textAlign: cs.textAlign,
+            textDecoration: (cs.textDecorationLine && cs.textDecorationLine !== "none") ? cs.textDecorationLine : "none",
+            color: cs.color,
+        };
+    }
+    cssText(info) {
+        const lines = [
+            `font-family: ${info.fontStack};`,
+            `font-size: ${info.fontSizePx};`,
+            `font-weight: ${info.fontWeight};`,
+            `line-height: ${info.lineHeight};`,
+            `letter-spacing: ${info.letterSpacing};`,
+            `color: ${info.color};`,
+        ];
+        if (info.fontStyle !== "normal")
+            lines.push(`font-style: ${info.fontStyle};`);
+        if (info.textTransform !== "none")
+            lines.push(`text-transform: ${info.textTransform};`);
+        if (info.textDecoration !== "none")
+            lines.push(`text-decoration: ${info.textDecoration};`);
+        return lines.join("\n");
+    }
+    renderCard(info, mx, my, pinned) {
+        const weight = info.fontWeightName ? `${info.fontWeight} · ${info.fontWeightName}` : info.fontWeight;
+        const previewStyle = `font-family:${info.fontStack};font-size:${info.fontSizePx};font-weight:${info.fontWeight};font-style:${info.fontStyle};letter-spacing:${info.letterSpacing};text-transform:${info.textTransform};color:${info.color};`;
+        const row = (label, value, extra = "") => `<div class="qa-inspect-row"><span class="qa-inspect-label">${label}</span><span class="qa-inspect-value">${extra}${value}</span></div>`;
+        this.card.innerHTML = `
+      <div class="qa-inspect-title">Aa Typography &lt;${info.tagName}&gt;${pinned ? '<span class="qa-type-pin">📌</span>' : ""}</div>
+      <div class="qa-type-preview" style="${previewStyle}">${escapeHtml(info.sample) || "AaBbCc 123"}</div>
+      ${row("Font", info.fontFamily)}
+      ${row("Size", `${info.fontSizePx} / ${info.fontSizeRem}`)}
+      ${row("Weight", weight)}
+      ${row("Line height", info.lineHeight)}
+      ${row("Letter spacing", info.letterSpacing)}
+      ${row("Style", info.fontStyle)}
+      ${row("Transform", info.textTransform)}
+      ${row("Align", info.textAlign)}
+      ${row("Decoration", info.textDecoration)}
+      ${row("Color", info.color, `<span class="qa-color-dot" style="background:${info.color}"></span>`)}
+      ${pinned ? `<div class="qa-type-actions"><button class="qa-type-copy">Copy CSS</button><span class="qa-type-hint">click text to re-pin</span></div>` : `<div class="qa-type-hint qa-type-hint-hover">Click to pin & copy</div>`}
+    `;
+        if (pinned) {
+            const copyBtn = this.card.querySelector(".qa-type-copy");
+            copyBtn?.addEventListener("click", async (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                try {
+                    await navigator.clipboard.writeText(this.cssText(info));
+                    copyBtn.textContent = "✓ Copied";
+                    window.setTimeout(() => { if (copyBtn.isConnected)
+                        copyBtn.textContent = "Copy CSS"; }, 1500);
+                }
+                catch {
+                    copyBtn.textContent = "Copy failed";
+                }
+            });
+        }
+        this.card.style.display = "block";
+        const cw = 280;
+        const ch = this.card.offsetHeight || 300;
+        let tx = mx + 16;
+        let ty = my + 16;
+        if (tx + cw > window.innerWidth - 8)
+            tx = mx - cw - 16;
+        if (ty + ch > window.innerHeight - 8)
+            ty = Math.max(8, window.innerHeight - ch - 8);
+        this.card.style.left = Math.max(8, tx) + "px";
+        this.card.style.top = ty + "px";
+        // Pinned card is interactive; hover card stays click-through.
+        this.card.style.pointerEvents = pinned ? "auto" : "none";
+    }
+    destroy() {
+        this.disable();
+        this.highlight.remove();
+        this.card.remove();
+    }
+}
+exports.Typography = Typography;
+function escapeHtml(str) {
+    return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 
 
 /***/ },
@@ -14261,30 +15586,45 @@ const canvas_manager_1 = __webpack_require__(2722);
 const inspector_1 = __webpack_require__(6279);
 const color_picker_1 = __webpack_require__(7276);
 const measure_1 = __webpack_require__(4790);
+const typography_1 = __webpack_require__(2077);
+const style_editor_1 = __webpack_require__(1621);
 const exporter_1 = __webpack_require__(625);
-// Prevent double-injection
+// Prevent double-injection. Reset on teardown so re-activation works.
 if (!window.__qaToolInjected) {
     window.__qaToolInjected = true;
     initQATool();
 }
 function initQATool() {
+    // All document-level listeners go through this so teardown is clean.
+    const ac = new AbortController();
+    const signal = ac.signal;
     // ── SVG Icons ───────────────────────────────────────────────────────────────
     const icons = {
         select: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 2L14 8L8 9L6 14L2 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
         rect: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="3" y="4" width="10" height="8" stroke="currentColor" stroke-width="1.5" rx="1"/></svg>',
         circle: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5" stroke="currentColor" stroke-width="1.5"/></svg>',
         arrow: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 13L13 3M13 3H7M13 3V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-        freehand: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 14C3 10 4 8 6 6C7 5 9 3 11 2M11 2L8 3M11 2L12 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        freehand: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10.5 2.5l3 3-7.3 7.3-3.2.6.6-3.2 7.3-7.3z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9 4l3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
         inspect: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4" stroke="currentColor" stroke-width="1.5"/><path d="M10 10L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-        colorpicker: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 14C11.314 14 14 11.314 14 8C14 4.686 11.314 2 8 2C4.686 2 2 4.686 2 8C2 9 2.5 10 3 10.5L5 12.5C5.5 13 6.5 14 8 14Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="6" r="1.5" fill="currentColor"/></svg>',
+        colorpicker: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 2.6a1.7 1.7 0 0 1 2.9 1.2 1.7 1.7 0 0 1-.5 1.2l-.9.9 1 1-1 1-1-1-5 5c-.2.2-.4.3-.6.35l-2 .5.5-2c.05-.2.15-.4.35-.6l5-5-1-1 1-1 1 1 .8-.9z"/></svg>',
         measure: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 13L13 3M5 13L5 11M7 13L7 10M9 13L9 10M11 13L11 11M3 11L5 11M3 9L6 9M3 7L6 7M3 5L5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+        typography: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 4V3H13V4M8 3V13M6 13H10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        coloreditor: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2a6 6 0 1 0 0 12c.83 0 1.5-.67 1.5-1.5 0-.4-.15-.75-.4-1.02-.24-.27-.35-.55-.35-.86 0-.62.5-1.12 1.12-1.12H11a3 3 0 0 0 3-3c0-2.8-2.7-4.5-6-4.5Z" stroke="currentColor" stroke-width="1.3"/><circle cx="5.5" cy="7" r="1" fill="currentColor"/><circle cx="8" cy="5" r="1" fill="currentColor"/><circle cx="10.5" cy="7" r="1" fill="currentColor"/></svg>',
         panel: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M2 6H14" stroke="currentColor" stroke-width="1.5"/></svg>',
         eye: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1 8C1 8 3.5 3 8 3C12.5 3 15 8 15 8C15 8 12.5 13 8 13C3.5 13 1 8 1 8Z" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.5"/></svg>',
         trash: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 4H13M5 4V3C5 2.448 5.448 2 6 2H10C10.552 2 11 2.448 11 3V4M12 4V13C12 13.552 11.552 14 11 14H5C4.448 14 4 13.552 4 13V4H12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
         layoutVertical: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="3" y="2" width="10" height="12" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M3 5H13M3 8H13M3 11H13" stroke="currentColor" stroke-width="1.5"/></svg>',
         layoutHorizontal: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5 3V13M8 3V13M11 3V13" stroke="currentColor" stroke-width="1.5"/></svg>',
         note: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 2H10L13 5V13C13 13.552 12.552 14 12 14H3C2.448 14 2 13.552 2 13V3C2 2.448 2.448 2 3 2Z" stroke="currentColor" stroke-width="1.5"/><path d="M10 2V5H13" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M5 7H10M5 9H10M5 11H8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-        lightning: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M9 2L3 9H8L7 14L13 7H8L9 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>'
+        lightning: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M9 2L3 9H8L7 14L13 7H8L9 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+        palette: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="2" width="5" height="5" rx="1" fill="currentColor"/><rect x="9" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="9" width="5" height="5" rx="1" fill="currentColor"/></svg>',
+        undo: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M5 4L2.5 6.5L5 9M2.5 6.5H10C12 6.5 13.5 8 13.5 10C13.5 12 12 13.5 10 13.5H6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        redo: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M11 4L13.5 6.5L11 9M13.5 6.5H6C4 6.5 2.5 8 2.5 10C2.5 12 4 13.5 6 13.5H10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        collapse: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 10l4-4 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        expand: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        pinOn: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5"/><text x="8" y="11" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor">1</text></svg>',
+        pinOff: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5"/><text x="8" y="11" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor">1</text><path d="M2.5 13.5L13.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+        more: '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="12.5" cy="8" r="1.4"/></svg>'
     };
     // ── Inject styles ───────────────────────────────────────────────────────────
     const styleEl = document.createElement("style");
@@ -14302,27 +15642,44 @@ function initQATool() {
     canvas.width = window.innerWidth;
     canvas.height = window.innerHeight;
     root.appendChild(canvas);
-    const canvasMgr = new canvas_manager_1.CanvasManager(canvas);
+    const canvasMgr = new canvas_manager_1.CanvasManager(canvas, signal);
     // ── Sub-tools ───────────────────────────────────────────────────────────────
     const inspector = new inspector_1.Inspector();
     const colorPicker = new color_picker_1.ColorPicker();
     const measureTool = new measure_1.MeasureTool();
+    const typography = new typography_1.Typography();
+    const styleEditor = new style_editor_1.StyleEditor();
     // ── State ───────────────────────────────────────────────────────────────────
     let activeTool = "select";
     let activeColor = "#ef4444";
-    let activeFillColor = "#ef444433"; // Semi-transparent red
+    let activeFillColor = "transparent";
     let activeStrokeColor = "#ef4444";
     let activeStrokeStyle = "solid";
-    let pendingAnnotation = null;
     let enabled = true;
     let toolbarLayout = localStorage.getItem("qa-toolbar-layout") || "vertical";
-    let quickDrawMode = localStorage.getItem("qa-quick-draw") !== "false"; // Default true
+    // v2 key resets any stale preference so drawing defaults to quick-draw (no dialog).
+    let quickDrawMode = localStorage.getItem("qa-quick-draw-v2") !== "false";
+    let collapsed = localStorage.getItem("qa-toolbar-collapsed") === "true";
+    let showPins = localStorage.getItem("qa-show-pins") === "true"; // default off
+    let stylePopoverOpen = false;
+    let overflowOpen = false;
+    let selectedId = null;
     // ── Toolbar ─────────────────────────────────────────────────────────────────
     const toolbar = document.createElement("div");
     toolbar.id = "qa-toolbar";
     root.appendChild(toolbar);
+    // Style popover (separate element so the toolbar layout never jumps)
+    const stylePopover = document.createElement("div");
+    stylePopover.id = "qa-style-popover";
+    stylePopover.style.display = "none";
+    root.appendChild(stylePopover);
+    // Overflow menu for secondary actions ("⋯")
+    const overflowMenu = document.createElement("div");
+    overflowMenu.id = "qa-overflow-menu";
+    overflowMenu.style.display = "none";
+    root.appendChild(overflowMenu);
     const TOOLS = [
-        { id: "select", iconKey: "select", label: "Select", shortcut: "S" },
+        { id: "select", iconKey: "select", label: "Select / Move", shortcut: "V" },
         { id: "rect", iconKey: "rect", label: "Rectangle", shortcut: "R" },
         { id: "circle", iconKey: "circle", label: "Circle", shortcut: "O" },
         { id: "arrow", iconKey: "arrow", label: "Arrow", shortcut: "A" },
@@ -14330,161 +15687,247 @@ function initQATool() {
         { id: "inspect", iconKey: "inspect", label: "Inspect", shortcut: "I" },
         { id: "colorpicker", iconKey: "colorpicker", label: "Color Picker", shortcut: "C" },
         { id: "measure", iconKey: "measure", label: "Measure", shortcut: "M" },
+        { id: "typography", iconKey: "typography", label: "Typography", shortcut: "T" },
+        { id: "coloreditor", iconKey: "coloreditor", label: "Style Editor", shortcut: "E" },
     ];
     const COLORS = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#3b82f6", "#a855f7", "#ec4899", "#ffffff"];
-    function buildToolbar() {
-        toolbar.innerHTML = "";
-        toolbar.className = toolbarLayout === "horizontal" ? "horizontal" : "";
-        // Drag handle
+    function makeBtn(html, title, onClick, opts) {
+        const btn = document.createElement("button");
+        btn.className = "qa-tool-btn" + (opts?.active ? " active" : "");
+        if (opts?.disabled)
+            btn.classList.add("qa-disabled");
+        // Native title tooltip — reliable and never clipped by the toolbar's overflow.
+        btn.title = title + (opts?.shortcut ? ` (${opts.shortcut})` : "");
+        btn.innerHTML = html;
+        btn.addEventListener("click", () => { if (!opts?.disabled)
+            onClick(); });
+        return btn;
+    }
+    function divider() {
+        const d = document.createElement("div");
+        d.className = "qa-toolbar-divider";
+        return d;
+    }
+    function makeHandle() {
         const handle = document.createElement("div");
         handle.className = "qa-drag-handle";
-        handle.textContent = toolbarLayout === "horizontal" ? "⋮⋮⋮" : "⋮⋮";
-        toolbar.appendChild(handle);
-        // Layout toggle button
-        const layoutBtn = document.createElement("button");
-        layoutBtn.className = "qa-tool-btn qa-layout-toggle";
-        layoutBtn.innerHTML = toolbarLayout === "vertical" ? icons.layoutHorizontal : icons.layoutVertical;
-        layoutBtn.title = toolbarLayout === "vertical" ? "Switch to horizontal" : "Switch to vertical";
-        layoutBtn.addEventListener("click", toggleLayout);
-        toolbar.appendChild(layoutBtn);
-        // Divider after layout toggle
-        const divLayout = document.createElement("div");
-        divLayout.className = "qa-toolbar-divider";
-        toolbar.appendChild(divLayout);
-        // Tool buttons
+        handle.title = "Drag to move";
+        // 2×3 dot grid like a standard drag affordance
+        for (let i = 0; i < 6; i++)
+            handle.appendChild(document.createElement("span"));
+        return handle;
+    }
+    // Empty/no-fill visual (diagonal stripe over dark) used when a swatch is transparent.
+    const EMPTY_SWATCH_BG = "linear-gradient(135deg, #ef4444 25%, transparent 25%, transparent 75%, #ef4444 75%), linear-gradient(135deg, #ef4444 25%, #1f2937 25%, #1f2937 75%, #ef4444 75%)";
+    function makeSwatchBtn(kind) {
+        const isStroke = kind === "stroke";
+        const value = isStroke ? activeStrokeColor : activeFillColor;
+        const isEmpty = !isStroke && (value === "transparent" || !value);
+        const btn = document.createElement("button");
+        btn.className = "qa-tool-btn qa-swatch-btn";
+        btn.dataset.swatch = kind;
+        const dot = document.createElement("span");
+        dot.className = "qa-swatch-dot" + (isStroke ? " qa-swatch-stroke" : "");
+        if (isEmpty) {
+            dot.classList.add("qa-swatch-empty");
+            dot.style.background = EMPTY_SWATCH_BG;
+            dot.style.backgroundSize = "6px 6px";
+            dot.style.backgroundPosition = "0 0, 3px 3px";
+        }
+        else if (isStroke) {
+            // Stroke shows as a ring so it reads differently from the solid fill swatch.
+            dot.style.borderColor = value;
+        }
+        else {
+            dot.style.background = value;
+        }
+        // No tooltip on the color swatches — the swatch itself communicates its purpose.
+        btn.innerHTML = "";
+        btn.appendChild(dot);
+        btn.addEventListener("click", toggleStylePopover);
+        return btn;
+    }
+    function buildToolbar() {
+        toolbar.innerHTML = "";
+        toolbar.className = (toolbarLayout === "horizontal" ? "horizontal" : "") + (collapsed ? " qa-collapsed" : "");
+        // Drag handle (dot grid)
+        toolbar.appendChild(makeHandle());
+        // Collapse / expand
+        const collapseBtn = makeBtn(collapsed ? icons.expand : icons.collapse, collapsed ? "Expand toolbar" : "Collapse toolbar", toggleCollapsed);
+        collapseBtn.classList.add("qa-collapse-toggle");
+        toolbar.appendChild(collapseBtn);
+        if (collapsed)
+            return; // puck mode shows only handle + expand
+        toolbar.appendChild(divider());
+        // Primary tools
         const section = document.createElement("div");
         section.className = "qa-toolbar-section";
         TOOLS.forEach((t) => {
-            const btn = document.createElement("button");
-            btn.className = "qa-tool-btn" + (t.id === activeTool ? " active" : "");
+            const btn = makeBtn(icons[t.iconKey], t.label, () => setTool(t.id), { active: t.id === activeTool, shortcut: t.shortcut });
             btn.dataset.tool = t.id;
-            btn.innerHTML = `${icons[t.iconKey]}<span class="qa-tooltip">${t.label} <kbd style="font-size:9px;opacity:0.6">${t.shortcut}</kbd></span>`;
-            btn.addEventListener("click", () => setTool(t.id));
             section.appendChild(btn);
         });
         toolbar.appendChild(section);
-        // Drawing style controls (only show for drawing tools)
+        toolbar.appendChild(divider());
+        // Live color swatches (stroke + fill) — show current color without opening the picker
         const drawingTools = ["rect", "circle", "arrow", "freehand"];
-        if (drawingTools.includes(activeTool)) {
-            // Divider
-            const div1 = document.createElement("div");
-            div1.className = "qa-toolbar-divider";
-            toolbar.appendChild(div1);
-            const styleSection = document.createElement("div");
-            styleSection.className = "qa-toolbar-section qa-style-section";
-            // Fill color group
-            const fillGroup = document.createElement("div");
-            fillGroup.className = "qa-style-group";
-            const fillLabel = document.createElement("div");
-            fillLabel.className = "qa-style-label";
-            fillLabel.textContent = "Fill";
-            fillGroup.appendChild(fillLabel);
-            const fillSwatches = document.createElement("div");
-            fillSwatches.className = "qa-style-swatches";
-            const fillColors = ["transparent", ...COLORS];
-            fillColors.forEach((c) => {
-                const swatch = document.createElement("span");
-                swatch.className = "qa-color-swatch qa-small-swatch";
-                if (c === "transparent") {
-                    swatch.style.background = "linear-gradient(135deg, #ef4444 25%, transparent 25%, transparent 75%, #ef4444 75%), linear-gradient(135deg, #ef4444 25%, #1f2937 25%, #1f2937 75%, #ef4444 75%)";
-                    swatch.style.backgroundSize = "6px 6px";
-                    swatch.style.backgroundPosition = "0 0, 3px 3px";
-                }
-                else {
-                    swatch.style.background = c;
-                }
-                swatch.style.outline = c === activeFillColor ? "2px solid white" : "none";
-                swatch.style.outlineOffset = "1px";
-                swatch.title = c === "transparent" ? "No fill" : c;
-                swatch.addEventListener("click", () => setFillColor(c));
-                fillSwatches.appendChild(swatch);
-            });
-            fillGroup.appendChild(fillSwatches);
-            styleSection.appendChild(fillGroup);
-            // Stroke color group
-            const strokeGroup = document.createElement("div");
-            strokeGroup.className = "qa-style-group";
-            const strokeLabel = document.createElement("div");
-            strokeLabel.className = "qa-style-label";
-            strokeLabel.textContent = "Stroke";
-            strokeGroup.appendChild(strokeLabel);
-            const strokeSwatches = document.createElement("div");
-            strokeSwatches.className = "qa-style-swatches";
-            COLORS.forEach((c) => {
-                const swatch = document.createElement("span");
-                swatch.className = "qa-color-swatch qa-small-swatch";
-                swatch.style.background = c;
-                swatch.style.outline = c === activeStrokeColor ? "2px solid white" : "none";
-                swatch.style.outlineOffset = "1px";
-                swatch.title = c;
-                swatch.addEventListener("click", () => setStrokeColor(c));
-                strokeSwatches.appendChild(swatch);
-            });
-            strokeGroup.appendChild(strokeSwatches);
-            styleSection.appendChild(strokeGroup);
-            // Stroke style group
-            const styleGroup = document.createElement("div");
-            styleGroup.className = "qa-style-group";
-            const strokeStyleLabel = document.createElement("div");
-            strokeStyleLabel.className = "qa-style-label";
-            strokeStyleLabel.textContent = "Style";
-            styleGroup.appendChild(strokeStyleLabel);
-            const styleButtons = document.createElement("div");
-            styleButtons.className = "qa-stroke-style-buttons";
-            const styles = [
-                { id: "solid", label: "━" },
-                { id: "dashed", label: "┉" },
-                { id: "dotted", label: "┈" }
-            ];
-            styles.forEach((s) => {
-                const btn = document.createElement("button");
-                btn.className = "qa-stroke-style-btn" + (s.id === activeStrokeStyle ? " active" : "");
-                btn.textContent = s.label;
-                btn.title = s.id.charAt(0).toUpperCase() + s.id.slice(1);
-                btn.addEventListener("click", () => setStrokeStyle(s.id));
-                styleButtons.appendChild(btn);
-            });
-            styleGroup.appendChild(styleButtons);
-            styleSection.appendChild(styleGroup);
-            toolbar.appendChild(styleSection);
+        const strokeSwatch = makeSwatchBtn("stroke");
+        const fillSwatch = makeSwatchBtn("fill");
+        if (!drawingTools.includes(activeTool)) {
+            strokeSwatch.classList.add("qa-dim");
+            fillSwatch.classList.add("qa-dim");
         }
-        // Divider before action buttons
-        const divAction = document.createElement("div");
-        divAction.className = "qa-toolbar-divider";
-        toolbar.appendChild(divAction);
-        // Quick draw mode toggle
-        const quickDrawBtn = document.createElement("button");
-        quickDrawBtn.className = "qa-tool-btn" + (quickDrawMode ? " active" : "");
-        quickDrawBtn.innerHTML = quickDrawMode
-            ? `${icons.lightning}<span class="qa-tooltip">Quick Draw ON (no dialogs) <kbd style="font-size:9px;opacity:0.6">Q</kbd></span>`
-            : `${icons.note}<span class="qa-tooltip">Add Notes ON (show dialog) <kbd style="font-size:9px;opacity:0.6">Q</kbd></span>`;
-        quickDrawBtn.addEventListener("click", toggleQuickDraw);
-        toolbar.appendChild(quickDrawBtn);
-        // Clear all button
-        const clearBtn = document.createElement("button");
-        clearBtn.className = "qa-tool-btn";
-        clearBtn.innerHTML = `${icons.trash}<span class="qa-tooltip">Clear all drawings <kbd style="font-size:9px;opacity:0.6">X</kbd></span>`;
-        clearBtn.addEventListener("click", () => {
-            if (store.count() > 0 && confirm(`Delete all ${store.count()} annotation(s)?`)) {
-                store.clear();
-                canvasMgr.setAnnotations([]);
-                if (panelOpen)
-                    renderPanel();
-            }
+        toolbar.appendChild(strokeSwatch);
+        toolbar.appendChild(fillSwatch);
+        // Quick draw toggle
+        toolbar.appendChild(makeBtn(quickDrawMode ? icons.lightning : icons.note, quickDrawMode ? "Quick Draw ON (no dialog)" : "Add Notes ON (dialog)", toggleQuickDraw, { active: quickDrawMode, shortcut: "Q" }));
+        // Number-pin visibility toggle
+        toolbar.appendChild(makeBtn(showPins ? icons.pinOn : icons.pinOff, showPins ? "Number pins shown — click to hide" : "Number pins hidden — click to show", toggleShowPins, { active: showPins, shortcut: "N" }));
+        toolbar.appendChild(divider());
+        // Undo / redo + panel (frequent actions stay inline)
+        toolbar.appendChild(makeBtn(icons.undo, "Undo", doUndo, { disabled: !store.canUndo(), shortcut: "⌘Z" }));
+        toolbar.appendChild(makeBtn(icons.redo, "Redo", doRedo, { disabled: !store.canRedo(), shortcut: "⇧⌘Z" }));
+        toolbar.appendChild(makeBtn(icons.panel, "Annotations panel", togglePanel, { active: panelOpen, shortcut: "P" }));
+        toolbar.appendChild(divider());
+        // Overflow "⋯" — secondary actions
+        const moreBtn = makeBtn(icons.more, "More", toggleOverflow, { active: overflowOpen });
+        moreBtn.classList.add("qa-more-btn");
+        toolbar.appendChild(moreBtn);
+        if (stylePopoverOpen && drawingTools.includes(activeTool)) {
+            renderStylePopover();
+        }
+        else {
+            stylePopover.style.display = "none";
+            stylePopoverOpen = false;
+        }
+        if (overflowOpen)
+            renderOverflow();
+        else
+            overflowMenu.style.display = "none";
+    }
+    // ── Overflow menu (secondary actions) ────────────────────────────────────────
+    function toggleOverflow() {
+        overflowOpen = !overflowOpen;
+        if (overflowOpen)
+            stylePopoverOpen = false;
+        buildToolbar();
+    }
+    function renderOverflow() {
+        const rows = [
+            {
+                icon: toolbarLayout === "vertical" ? icons.layoutHorizontal : icons.layoutVertical,
+                label: toolbarLayout === "vertical" ? "Horizontal layout" : "Vertical layout",
+                onClick: () => { overflowOpen = false; toggleLayout(); },
+            },
+            { icon: icons.eye, label: "Hide overlay  (H)", onClick: () => { overflowOpen = false; toggleEnabled(); } },
+            { icon: icons.trash, label: `Clear all${store.count() ? " (" + store.count() + ")" : ""}`, danger: true, onClick: () => {
+                    if (store.count() > 0) {
+                        store.clear();
+                        refreshAfterMutation();
+                    }
+                    overflowOpen = false;
+                    renderOverflow();
+                } },
+        ];
+        overflowMenu.innerHTML = "";
+        rows.forEach((r) => {
+            const row = document.createElement("button");
+            row.className = "qa-overflow-row" + (r.danger ? " qa-danger" : "");
+            row.innerHTML = `<span class="qa-overflow-ic">${r.icon}</span><span>${r.label}</span>`;
+            row.addEventListener("click", () => { r.onClick(); if (!overflowOpen)
+                buildToolbar(); });
+            overflowMenu.appendChild(row);
         });
-        toolbar.appendChild(clearBtn);
-        // Panel toggle
-        const panelBtn = document.createElement("button");
-        panelBtn.className = "qa-tool-btn";
-        panelBtn.innerHTML = `${icons.panel}<span class="qa-tooltip">Annotations panel <kbd style="font-size:9px;opacity:0.6">P</kbd></span>`;
-        panelBtn.addEventListener("click", togglePanel);
-        toolbar.appendChild(panelBtn);
-        // Toggle off
-        const offBtn = document.createElement("button");
-        offBtn.className = "qa-tool-btn";
-        offBtn.innerHTML = `${icons.eye}<span class="qa-tooltip">Hide/Show <kbd style="font-size:9px;opacity:0.6">H</kbd></span>`;
-        offBtn.addEventListener("click", toggleEnabled);
-        toolbar.appendChild(offBtn);
+        overflowMenu.style.display = "block";
+        const tb = toolbar.getBoundingClientRect();
+        // Anchor near the toolbar; flip side if needed.
+        if (toolbarLayout === "vertical") {
+            const left = tb.right + 8 + 200 > window.innerWidth ? tb.left - 208 : tb.right + 8;
+            overflowMenu.style.left = Math.max(8, left) + "px";
+            overflowMenu.style.top = Math.min(tb.top, window.innerHeight - 160) + "px";
+        }
+        else {
+            overflowMenu.style.left = Math.min(tb.right - 200, window.innerWidth - 208) + "px";
+            const top = tb.bottom + 8 + 160 > window.innerHeight ? tb.top - 168 : tb.bottom + 8;
+            overflowMenu.style.top = Math.max(8, top) + "px";
+        }
+    }
+    // ── Style popover ────────────────────────────────────────────────────────────
+    function toggleStylePopover() {
+        const drawingTools = ["rect", "circle", "arrow", "freehand"];
+        if (!drawingTools.includes(activeTool)) {
+            // Jump to a drawing tool so the style controls are meaningful.
+            setTool("rect");
+        }
+        stylePopoverOpen = !stylePopoverOpen;
+        buildToolbar();
+    }
+    function renderStylePopover() {
+        const swatch = (c, selected, onClick, isTransparent = false) => {
+            const s = document.createElement("span");
+            s.className = "qa-color-swatch qa-small-swatch";
+            if (isTransparent) {
+                s.style.background = "linear-gradient(135deg, #ef4444 25%, transparent 25%, transparent 75%, #ef4444 75%), linear-gradient(135deg, #ef4444 25%, #1f2937 25%, #1f2937 75%, #ef4444 75%)";
+                s.style.backgroundSize = "6px 6px";
+                s.style.backgroundPosition = "0 0, 3px 3px";
+                s.title = "No fill";
+            }
+            else {
+                s.style.background = c;
+                s.title = c;
+            }
+            s.style.outline = selected ? "2px solid white" : "none";
+            s.style.outlineOffset = "1px";
+            s.addEventListener("click", onClick);
+            return s;
+        };
+        stylePopover.innerHTML = "";
+        const strokeGroup = document.createElement("div");
+        strokeGroup.className = "qa-style-group";
+        strokeGroup.innerHTML = `<div class="qa-style-label">Stroke</div>`;
+        const strokeRow = document.createElement("div");
+        strokeRow.className = "qa-style-swatches";
+        COLORS.forEach((c) => strokeRow.appendChild(swatch(c, c === activeStrokeColor, () => setStrokeColor(c))));
+        strokeGroup.appendChild(strokeRow);
+        stylePopover.appendChild(strokeGroup);
+        const fillGroup = document.createElement("div");
+        fillGroup.className = "qa-style-group";
+        fillGroup.innerHTML = `<div class="qa-style-label">Fill</div>`;
+        const fillRow = document.createElement("div");
+        fillRow.className = "qa-style-swatches";
+        fillRow.appendChild(swatch("transparent", activeFillColor === "transparent", () => setFillColor("transparent"), true));
+        COLORS.forEach((c) => {
+            const fillVal = c + "33";
+            fillRow.appendChild(swatch(c, activeFillColor === fillVal, () => setFillColor(fillVal)));
+        });
+        fillGroup.appendChild(fillRow);
+        stylePopover.appendChild(fillGroup);
+        const styleGroup = document.createElement("div");
+        styleGroup.className = "qa-style-group";
+        styleGroup.innerHTML = `<div class="qa-style-label">Line</div>`;
+        const styleRow = document.createElement("div");
+        styleRow.className = "qa-stroke-style-buttons";
+        [{ id: "solid", label: "━" }, { id: "dashed", label: "┉" }, { id: "dotted", label: "┈" }].forEach((s) => {
+            const b = document.createElement("button");
+            b.className = "qa-stroke-style-btn" + (s.id === activeStrokeStyle ? " active" : "");
+            b.textContent = s.label;
+            b.title = s.id;
+            b.addEventListener("click", () => setStrokeStyle(s.id));
+            styleRow.appendChild(b);
+        });
+        styleGroup.appendChild(styleRow);
+        stylePopover.appendChild(styleGroup);
+        // Position next to the toolbar
+        stylePopover.style.display = "block";
+        const tb = toolbar.getBoundingClientRect();
+        if (toolbarLayout === "vertical") {
+            stylePopover.style.left = Math.min(tb.right + 8, window.innerWidth - 180) + "px";
+            stylePopover.style.top = tb.top + "px";
+        }
+        else {
+            stylePopover.style.left = tb.left + "px";
+            stylePopover.style.top = (tb.bottom + 8) + "px";
+        }
     }
     // ── Tool switching ─────────────────────────────────────────────────────────
     function setTool(tool) {
@@ -14493,43 +15936,47 @@ function initQATool() {
         inspector.disable();
         colorPicker.disable();
         measureTool.disable();
+        typography.disable();
+        styleEditor.disable();
         if (tool === "inspect")
-            inspector.enable((info) => {
-                // Flash inspect result in panel
-                renderPanel();
-            });
+            inspector.enable(() => { if (panelOpen)
+                renderPanel(); });
         if (tool === "colorpicker")
             colorPicker.enable();
         if (tool === "measure")
             measureTool.enable();
-        buildToolbar();
-    }
-    function setColor(color) {
-        activeColor = color;
-        canvasMgr.setColor(color);
+        if (tool === "typography")
+            typography.enable();
+        if (tool === "coloreditor")
+            styleEditor.enable();
+        const drawingTools = ["rect", "circle", "arrow", "freehand"];
+        if (!drawingTools.includes(tool) && stylePopoverOpen)
+            stylePopoverOpen = false;
         buildToolbar();
     }
     function setFillColor(color) {
         activeFillColor = color;
         canvasMgr.setFillColor(color);
-        buildToolbar();
+        buildToolbar(); // refresh the live fill swatch (also re-renders the popover if open)
     }
     function setStrokeColor(color) {
         activeStrokeColor = color;
-        activeColor = color; // Update active color too for backward compatibility
+        activeColor = color;
         canvasMgr.setColor(color);
         canvasMgr.setStrokeColor(color);
-        buildToolbar();
+        buildToolbar(); // refresh the live stroke swatch (also re-renders the popover if open)
     }
     function setStrokeStyle(style) {
         activeStrokeStyle = style;
         canvasMgr.setStrokeStyle(style);
-        buildToolbar();
+        if (stylePopoverOpen)
+            renderStylePopover();
     }
     function toggleLayout() {
         toolbarLayout = toolbarLayout === "vertical" ? "horizontal" : "vertical";
         localStorage.setItem("qa-toolbar-layout", toolbarLayout);
-        // Reset toolbar position to default
+        // Reset to a sane default anchor for the new orientation.
+        localStorage.removeItem("qa-toolbar-pos");
         if (toolbarLayout === "horizontal") {
             toolbar.style.left = "50%";
             toolbar.style.top = "16px";
@@ -14541,11 +15988,61 @@ function initQATool() {
             toolbar.style.transform = "translateY(-50%)";
         }
         buildToolbar();
+        requestAnimationFrame(clampToolbar);
     }
     function toggleQuickDraw() {
         quickDrawMode = !quickDrawMode;
-        localStorage.setItem("qa-quick-draw", quickDrawMode.toString());
+        localStorage.setItem("qa-quick-draw-v2", quickDrawMode.toString());
         buildToolbar();
+    }
+    function toggleShowPins() {
+        showPins = !showPins;
+        localStorage.setItem("qa-show-pins", showPins.toString());
+        canvasMgr.setShowPins(showPins);
+        buildToolbar();
+    }
+    function toggleCollapsed() {
+        collapsed = !collapsed;
+        localStorage.setItem("qa-toolbar-collapsed", collapsed.toString());
+        if (collapsed) {
+            stylePopoverOpen = false;
+            stylePopover.style.display = "none";
+        }
+        buildToolbar();
+        requestAnimationFrame(clampToolbar);
+    }
+    // ── Undo / redo ──────────────────────────────────────────────────────────────
+    function refreshAfterMutation() {
+        canvasMgr.setAnnotations(store.getAll());
+        if (panelOpen)
+            renderPanel();
+        buildToolbar();
+    }
+    function doUndo() {
+        if (store.undo())
+            refreshAfterMutation();
+    }
+    function doRedo() {
+        if (store.redo())
+            refreshAfterMutation();
+    }
+    // ── Clear with inline confirm ──────────────────────────────────────────────
+    let clearTimer = null;
+    function requestClear(btn) {
+        if (store.count() === 0)
+            return;
+        if (btn.dataset.confirm === "1") {
+            store.clear();
+            refreshAfterMutation();
+            return;
+        }
+        btn.dataset.confirm = "1";
+        btn.classList.add("qa-confirm");
+        btn.innerHTML = icons.trash;
+        btn.title = `Click again to clear ${store.count()}`;
+        if (clearTimer)
+            window.clearTimeout(clearTimer);
+        clearTimer = window.setTimeout(() => { btn.dataset.confirm = "0"; btn.classList.remove("qa-confirm"); buildToolbar(); }, 2500);
     }
     // ── Panel ──────────────────────────────────────────────────────────────────
     const panel = document.createElement("div");
@@ -14556,6 +16053,7 @@ function initQATool() {
         panelOpen = !panelOpen;
         panel.classList.toggle("open", panelOpen);
         renderPanel();
+        buildToolbar();
     }
     function renderPanel() {
         const annotations = store.getAll();
@@ -14565,7 +16063,7 @@ function initQATool() {
         <span class="qa-panel-count">${annotations.length}</span>
       </div>
       <div class="qa-panel-actions">
-        <button class="qa-export-btn" id="qa-export-png">PNG</button>
+        <button class="qa-export-btn primary" id="qa-export-png">⬇ PNG</button>
         <button class="qa-export-btn" id="qa-export-pdf">PDF</button>
         <button class="qa-export-btn" id="qa-clear-all" style="color:#fca5a5">Clear</button>
       </div>
@@ -14578,131 +16076,228 @@ function initQATool() {
                    <path d="M16 16H32M16 22H32M16 28H24" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
                  </svg>
                </div>
-               <p>No annotations yet.<br>Use drawing tools to mark up the page.</p>
+               <p>No annotations yet.<br>Draw on the page to mark up issues.</p>
              </div>`
             : annotations.map((ann, i) => `
-              <div class="qa-annotation-item" data-id="${ann.id}">
+              <div class="qa-annotation-item${ann.id === selectedId ? " qa-active" : ""}" data-id="${ann.id}">
                 <div class="qa-item-top">
-                  ${ann.type ? `<span class="qa-item-type-badge qa-badge-${ann.type}">${ann.type}</span>` : `<span class="qa-item-type-badge" style="background:#6b7280">draw</span>`}
-                  <span class="qa-item-color-dot" style="background:${ann.color}"></span>
-                  <span class="qa-item-tool">${ann.tool}</span>
+                  <span class="qa-item-num">${i + 1}</span>
+                  ${ann.type ? `<span class="qa-item-type-badge qa-badge-${ann.type}">${ann.type}</span>` : ``}
+                  ${ann.severity ? `<span class="qa-item-sev qa-sev-${ann.severity}">${ann.severity}</span>` : ``}
                   <span style="flex:1"></span>
-                  <span class="qa-item-tool">#${i + 1}</span>
+                  <span class="qa-item-tool">${ann.tool}</span>
                 </div>
                 ${ann.comment
                 ? `<div class="qa-item-comment">${escapeHtml(ann.comment)}</div>`
-                : `<div class="qa-item-no-comment">No comment</div>`}
-                <button class="qa-item-delete" data-delete="${ann.id}">✕</button>
+                : `<div class="qa-item-no-comment">No comment — click ✎ to add</div>`}
+                <div class="qa-item-buttons">
+                  <button class="qa-item-edit" data-edit="${ann.id}" title="Edit">✎</button>
+                  <button class="qa-item-delete" data-delete="${ann.id}" title="Delete">✕</button>
+                </div>
               </div>
             `).join("")}
       </div>
     `;
-        panel.querySelector("#qa-export-png")?.addEventListener("click", async () => {
-            await (0, exporter_1.exportPNG)(store.getAll());
-        });
-        panel.querySelector("#qa-export-pdf")?.addEventListener("click", async () => {
-            await (0, exporter_1.exportPDF)(store.getAll());
-        });
-        panel.querySelector("#qa-clear-all")?.addEventListener("click", () => {
-            if (confirm("Delete all annotations?")) {
+        panel.querySelector("#qa-export-png")?.addEventListener("click", async () => { await (0, exporter_1.exportPNG)(store.getAll()); });
+        panel.querySelector("#qa-export-pdf")?.addEventListener("click", async () => { await (0, exporter_1.exportPDF)(store.getAll()); });
+        panel.querySelector("#qa-clear-all")?.addEventListener("click", (e) => {
+            const b = e.currentTarget;
+            if (store.count() === 0)
+                return;
+            if (b.dataset.confirm === "1") {
                 store.clear();
-                canvasMgr.setAnnotations([]);
-                renderPanel();
+                refreshAfterMutation();
+                return;
             }
+            b.dataset.confirm = "1";
+            b.textContent = `Confirm clear ${store.count()}?`;
+            window.setTimeout(() => { if (b.isConnected) {
+                b.dataset.confirm = "0";
+                b.textContent = "Clear";
+            } }, 2500);
         });
         panel.querySelectorAll("[data-delete]").forEach((btn) => {
             btn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 const id = btn.dataset.delete;
                 store.remove(id);
-                canvasMgr.setAnnotations(store.getAll());
-                renderPanel();
+                if (selectedId === id)
+                    selectedId = null;
+                refreshAfterMutation();
+            });
+        });
+        panel.querySelectorAll("[data-edit]").forEach((btn) => {
+            btn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                const id = btn.dataset.edit;
+                const ann = store.getAll().find((a) => a.id === id);
+                if (ann)
+                    openEditDialog(ann);
+            });
+        });
+        // Click item → scroll into view + select
+        panel.querySelectorAll(".qa-annotation-item").forEach((item) => {
+            item.addEventListener("click", () => {
+                const id = item.dataset.id;
+                focusAnnotation(id);
             });
         });
     }
-    // ── Comment dialog ─────────────────────────────────────────────────────────
-    function showCommentDialog(partial, x, y) {
-        let selectedType = null;
+    function focusAnnotation(id) {
+        const ann = store.getAll().find((a) => a.id === id);
+        if (!ann)
+            return;
+        selectedId = id;
+        setTool("select");
+        canvasMgr.selectById(id);
+        // Scroll the mark to roughly the viewport center (doc coords).
+        const docX = ann.x ?? ann.x1 ?? ann.points?.[0]?.x ?? 0;
+        const docY = ann.y ?? ann.y1 ?? ann.points?.[0]?.y ?? 0;
+        window.scrollTo({
+            left: Math.max(0, docX - window.innerWidth / 2),
+            top: Math.max(0, docY - window.innerHeight / 2),
+            behavior: "smooth",
+        });
+        renderPanel();
+    }
+    // ── Annotation dialog (create + edit) ────────────────────────────────────────
+    const dialogIcons = {
+        bug: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2C6.895 2 6 2.895 6 4C6 4.74 6.402 5.387 7 5.732V7H5.5C5.224 7 5 7.224 5 7.5V8.5C5 8.776 5.224 9 5.5 9H7V10H5.5C5.224 10 5 10.224 5 10.5V11.5C5 11.776 5.224 12 5.5 12H7C7 13.105 7.895 14 9 14C10.105 14 11 13.105 11 12H12.5C12.776 12 13 11.776 13 11.5V10.5C13 10.224 12.776 10 12.5 10H11V9H12.5C12.776 9 13 8.776 13 8.5V7.5C13 7.224 12.776 7 12.5 7H11V5.732C11.598 5.387 12 4.74 12 4C12 2.895 11.105 2 10 2C9.5 2 9.065 2.196 8.732 2.5C8.535 2.187 8.287 1.913 8 1.686C7.713 1.913 7.465 2.187 7.268 2.5C6.935 2.196 6.5 2 6 2Z"/></svg>',
+        improvement: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1L9.5 5.5L14 7L9.5 8.5L8 13L6.5 8.5L2 7L6.5 5.5L8 1Z"/></svg>',
+        question: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="12" r="1"/><path d="M8 2C5.791 2 4 3.791 4 6H6C6 4.895 6.895 4 8 4C9.105 4 10 4.895 10 6C10 7 9 7.5 8.5 8.5C8 9.5 8 10 8 10H10C10 10 10 9.5 10.5 8.5C11 7.5 12 7 12 6C12 3.791 10.209 2 8 2Z"/></svg>',
+        draw: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M11.5 2L14 4.5L5.5 13H3V10.5L11.5 2Z"/></svg>'
+    };
+    function buildDialog(opts) {
+        document.getElementById("qa-comment-dialog")?.remove();
+        let selectedType = opts.initialType;
+        let selectedSeverity = opts.initialSeverity;
         const dialog = document.createElement("div");
         dialog.id = "qa-comment-dialog";
-        const dialogIcons = {
-            bug: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2C6.895 2 6 2.895 6 4C6 4.74 6.402 5.387 7 5.732V7H5.5C5.224 7 5 7.224 5 7.5V8.5C5 8.776 5.224 9 5.5 9H7V10H5.5C5.224 10 5 10.224 5 10.5V11.5C5 11.776 5.224 12 5.5 12H7C7 13.105 7.895 14 9 14C10.105 14 11 13.105 11 12H12.5C12.776 12 13 11.776 13 11.5V10.5C13 10.224 12.776 10 12.5 10H11V9H12.5C12.776 9 13 8.776 13 8.5V7.5C13 7.224 12.776 7 12.5 7H11V5.732C11.598 5.387 12 4.74 12 4C12 2.895 11.105 2 10 2C9.5 2 9.065 2.196 8.732 2.5C8.535 2.187 8.287 1.913 8 1.686C7.713 1.913 7.465 2.187 7.268 2.5C6.935 2.196 6.5 2 6 2Z"/></svg>',
-            improvement: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1L9.5 5.5L14 7L9.5 8.5L8 13L6.5 8.5L2 7L6.5 5.5L8 1Z"/></svg>',
-            question: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="12" r="1"/><path d="M8 2C5.791 2 4 3.791 4 6H6C6 4.895 6.895 4 8 4C9.105 4 10 4.895 10 6C10 7 9 7.5 8.5 8.5C8 9.5 8 10 8 10H10C10 10 10 9.5 10.5 8.5C11 7.5 12 7 12 6C12 3.791 10.209 2 8 2Z"/></svg>',
-            draw: '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M11.5 2L14 4.5L5.5 13H3V10.5L11.5 2Z"/></svg>'
-        };
         dialog.innerHTML = `
-      <h4>Add Annotation</h4>
+      <h4>Annotation</h4>
       <div class="qa-type-row">
         <button class="qa-type-btn" data-type="bug">${dialogIcons.bug} Bug</button>
         <button class="qa-type-btn" data-type="improvement">${dialogIcons.improvement} Improve</button>
         <button class="qa-type-btn" data-type="question">${dialogIcons.question} Question</button>
         <button class="qa-type-btn" data-type="none">${dialogIcons.draw} Draw Only</button>
       </div>
-      <textarea class="qa-dialog-textarea" rows="3" placeholder="Add a comment (optional)…"></textarea>
+      <div class="qa-sev-label">Severity</div>
+      <div class="qa-sev-row">
+        <button class="qa-sev-btn" data-sev="critical">Critical</button>
+        <button class="qa-sev-btn" data-sev="major">Major</button>
+        <button class="qa-sev-btn" data-sev="minor">Minor</button>
+        <button class="qa-sev-btn" data-sev="none">None</button>
+      </div>
+      <textarea class="qa-dialog-textarea" rows="3" placeholder="Describe the issue…"></textarea>
       <div class="qa-dialog-actions">
         <button class="qa-btn-cancel">Cancel</button>
         <button class="qa-btn-save">Save</button>
       </div>
     `;
-        // Position near drawn shape
+        // Convert doc coords → viewport for placement.
+        const x = opts.docX - window.scrollX;
+        const y = opts.docY - window.scrollY;
         let dx = x + 16;
         let dy = y;
         if (dx + 280 > window.innerWidth)
             dx = x - 296;
-        if (dy + 200 > window.innerHeight)
-            dy = window.innerHeight - 210;
+        if (dy + 260 > window.innerHeight)
+            dy = window.innerHeight - 270;
         dialog.style.left = Math.max(8, dx) + "px";
         dialog.style.top = Math.max(8, dy) + "px";
         root.appendChild(dialog);
-        // Type buttons
-        dialog.querySelectorAll(".qa-type-btn").forEach((btn) => {
-            btn.addEventListener("click", () => {
-                dialog.querySelectorAll(".qa-type-btn").forEach((b) => {
-                    b.className = "qa-type-btn";
-                });
-                const type = btn.dataset.type;
-                if (type === "none") {
-                    selectedType = null;
-                    btn.classList.add("active-none");
-                }
-                else {
-                    selectedType = type;
-                    btn.classList.add(`active-${type}`);
+        const syncType = () => {
+            dialog.querySelectorAll(".qa-type-btn").forEach((b) => {
+                const t = b.dataset.type;
+                b.className = "qa-type-btn";
+                if ((t === "none" && !selectedType) || t === selectedType) {
+                    b.classList.add(t === "none" ? "active-none" : `active-${t}`);
                 }
             });
+        };
+        const syncSev = () => {
+            dialog.querySelectorAll(".qa-sev-btn").forEach((b) => {
+                const s = b.dataset.sev;
+                b.classList.toggle("active", (s === "none" && !selectedSeverity) || s === selectedSeverity);
+            });
+        };
+        dialog.querySelectorAll(".qa-type-btn").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const t = btn.dataset.type;
+                selectedType = t === "none" ? null : t;
+                syncType();
+            });
         });
-        dialog.querySelector(".qa-btn-cancel")?.addEventListener("click", () => {
-            dialog.remove();
+        dialog.querySelectorAll(".qa-sev-btn").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const s = btn.dataset.sev;
+                selectedSeverity = s === "none" ? null : s;
+                syncSev();
+            });
         });
+        const textarea = dialog.querySelector(".qa-dialog-textarea");
+        textarea.value = opts.initialComment;
+        dialog.querySelector(".qa-btn-cancel")?.addEventListener("click", () => dialog.remove());
         dialog.querySelector(".qa-btn-save")?.addEventListener("click", () => {
-            const comment = dialog.querySelector(".qa-dialog-textarea").value.trim();
-            const annotation = {
-                id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                ...(selectedType && { type: selectedType }),
-                comment,
-                color: activeColor,
-                fillColor: activeFillColor,
-                strokeColor: activeStrokeColor,
-                strokeStyle: activeStrokeStyle,
-                createdAt: Date.now(),
-                pageUrl: window.location.href,
-                ...partial,
-            };
-            store.add(annotation);
-            canvasMgr.setAnnotations(store.getAll());
-            if (panelOpen)
-                renderPanel();
+            opts.onSave(selectedType, selectedSeverity, textarea.value.trim());
             dialog.remove();
         });
-        // Auto-focus textarea
-        setTimeout(() => dialog.querySelector(".qa-dialog-textarea")?.focus(), 50);
+        syncType();
+        syncSev();
+        setTimeout(() => textarea.focus(), 50);
+    }
+    function showCreateDialog(partial, docX, docY) {
+        buildDialog({
+            initialType: null,
+            initialSeverity: null,
+            initialComment: "",
+            docX, docY,
+            onSave: (type, severity, comment) => {
+                const annotation = {
+                    id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                    ...(type && { type }),
+                    ...(severity && { severity }),
+                    comment,
+                    color: activeColor,
+                    fillColor: activeFillColor,
+                    strokeColor: activeStrokeColor,
+                    strokeStyle: activeStrokeStyle,
+                    createdAt: Date.now(),
+                    pageUrl: window.location.href,
+                    ...partial,
+                };
+                store.add(annotation);
+                refreshAfterMutation();
+            },
+        });
+    }
+    function openEditDialog(ann) {
+        const docX = ann.x ?? ann.x1 ?? ann.points?.[0]?.x ?? window.scrollX + window.innerWidth / 2;
+        const docY = ann.y ?? ann.y1 ?? ann.points?.[0]?.y ?? window.scrollY + window.innerHeight / 2;
+        buildDialog({
+            initialType: ann.type ?? null,
+            initialSeverity: ann.severity ?? null,
+            initialComment: ann.comment ?? "",
+            docX, docY,
+            onSave: (type, severity, comment) => {
+                store.snapshot();
+                const updated = { ...ann, comment };
+                if (type)
+                    updated.type = type;
+                else
+                    delete updated.type;
+                if (severity)
+                    updated.severity = severity;
+                else
+                    delete updated.severity;
+                store.update(updated);
+                refreshAfterMutation();
+            },
+        });
     }
     // ── Canvas events ──────────────────────────────────────────────────────────
     canvasMgr.onComplete((partial) => {
-        pendingAnnotation = partial;
         if (quickDrawMode) {
-            // Quick draw mode: save immediately without dialog
             const annotation = {
                 id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                 comment: "",
@@ -14715,20 +16310,24 @@ function initQATool() {
                 ...partial,
             };
             store.add(annotation);
-            canvasMgr.setAnnotations(store.getAll());
-            if (panelOpen)
-                renderPanel();
+            refreshAfterMutation();
         }
         else {
-            // Show dialog for adding notes
-            const cx = partial.x ?? partial.x1 ?? partial.points?.[0]?.x ?? window.innerWidth / 2;
-            const cy = partial.y ?? partial.y1 ?? partial.points?.[0]?.y ?? window.innerHeight / 2;
-            showCommentDialog(partial, cx, cy);
+            const cx = partial.x ?? partial.x1 ?? partial.points?.[0]?.x ?? window.scrollX + window.innerWidth / 2;
+            const cy = partial.y ?? partial.y1 ?? partial.points?.[0]?.y ?? window.scrollY + window.innerHeight / 2;
+            showCreateDialog(partial, cx, cy);
         }
     });
     canvasMgr.onUpdate((annotation) => {
-        // Update annotation in store when resized/modified
         store.update(annotation);
+        if (panelOpen)
+            renderPanel();
+    });
+    // Snapshot once at the start of a move/resize gesture so it can be undone.
+    canvasMgr.onGesture(() => store.snapshot());
+    // Keep panel highlight in sync with canvas selection.
+    canvasMgr.onSelect((ann) => {
+        selectedId = ann ? ann.id : null;
         if (panelOpen)
             renderPanel();
     });
@@ -14737,12 +16336,30 @@ function initQATool() {
     canvas.addEventListener("mouseup", (e) => canvasMgr.handleMouseUp(e));
     // ── Keyboard shortcuts ─────────────────────────────────────────────────────
     document.addEventListener("keydown", (e) => {
-        if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
+        const t = e.target;
+        if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t?.isContentEditable)
             return;
+        // Undo / redo (don't let letter shortcuts fire with modifiers held)
+        if (e.metaKey || e.ctrlKey) {
+            const k = e.key.toLowerCase();
+            if (k === "z") {
+                e.preventDefault();
+                if (e.shiftKey)
+                    doRedo();
+                else
+                    doUndo();
+            }
+            else if (k === "y") {
+                e.preventDefault();
+                doRedo();
+            }
+            return;
+        }
         const key = e.key.toLowerCase();
         const map = {
-            s: "select", r: "rect", o: "circle", a: "arrow",
-            f: "freehand", i: "inspect", c: "colorpicker", m: "measure",
+            v: "select", s: "select", r: "rect", o: "circle", a: "arrow",
+            f: "freehand", i: "inspect", c: "colorpicker", m: "measure", t: "typography",
+            e: "coloreditor",
         };
         if (map[key])
             setTool(map[key]);
@@ -14752,31 +16369,65 @@ function initQATool() {
             toggleEnabled();
         if (key === "q")
             toggleQuickDraw();
+        if (key === "n")
+            toggleShowPins();
         if (key === "x") {
-            if (store.count() > 0 && confirm(`Delete all ${store.count()} annotation(s)?`)) {
+            if (store.count() > 0) {
                 store.clear();
-                canvasMgr.setAnnotations([]);
-                if (panelOpen)
-                    renderPanel();
+                refreshAfterMutation();
             }
         }
-        if (key === "escape") {
-            setTool("select");
-            document.getElementById("qa-comment-dialog")?.remove();
-        }
-        // Quick delete selected annotation
         if (key === "delete" || key === "backspace") {
             const selected = canvasMgr.getSelectedAnnotation();
             if (selected) {
                 canvasMgr.deleteSelected();
                 store.remove(selected.id);
-                canvasMgr.setAnnotations(store.getAll());
-                if (panelOpen)
-                    renderPanel();
+                if (selectedId === selected.id)
+                    selectedId = null;
+                refreshAfterMutation();
             }
         }
-    });
-    // ── Toggle ─────────────────────────────────────────────────────────────────
+    }, { signal });
+    // ── Progressive Esc (capture phase so page handlers can't swallow it) ─────────
+    // Stage 1: close any open dialog / popover / overflow.
+    // Stage 2: clear all drawings.
+    // Stage 3: close the toolbar and stop the tool entirely.
+    document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape")
+            return;
+        const t = e.target;
+        const dialog = document.getElementById("qa-comment-dialog");
+        const inOurDialog = !!dialog && dialog.contains(t);
+        // Ignore typing in page inputs, but always allow Esc to cancel our own dialog.
+        if (!inOurDialog && (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t?.isContentEditable))
+            return;
+        if (dialog) {
+            dialog.remove();
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+        if (stylePopoverOpen || overflowOpen) {
+            stylePopoverOpen = false;
+            overflowOpen = false;
+            buildToolbar();
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+        if (store.count() > 0) {
+            store.clear();
+            refreshAfterMutation();
+            setTool("select");
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+        teardown();
+        e.preventDefault();
+        e.stopPropagation();
+    }, { signal, capture: true });
+    // ── Toggle visibility ────────────────────────────────────────────────────────
     function toggleEnabled() {
         enabled = !enabled;
         canvas.style.display = enabled ? "block" : "none";
@@ -14785,11 +16436,28 @@ function initQATool() {
             inspector.disable();
             colorPicker.disable();
             measureTool.disable();
+            typography.disable();
+            styleEditor.disable();
             panel.classList.remove("open");
             panelOpen = false;
+            stylePopover.style.display = "none";
+            stylePopoverOpen = false;
+            overflowMenu.style.display = "none";
+            overflowOpen = false;
         }
     }
-    // ── Drag toolbar ───────────────────────────────────────────────────────────
+    // Close popover / overflow when clicking outside them and the toolbar.
+    document.addEventListener("mousedown", (e) => {
+        const t = e.target;
+        if (toolbar.contains(t) || stylePopover.contains(t) || overflowMenu.contains(t))
+            return;
+        if (overflowOpen || stylePopoverOpen) {
+            overflowOpen = false;
+            stylePopoverOpen = false;
+            buildToolbar();
+        }
+    }, { signal });
+    // ── Drag toolbar (clamped so it can never be lost) ───────────────────────────
     let dragOffX = 0, dragOffY = 0, draggingToolbar = false;
     toolbar.addEventListener("mousedown", (e) => {
         const target = e.target;
@@ -14804,27 +16472,107 @@ function initQATool() {
     document.addEventListener("mousemove", (e) => {
         if (!draggingToolbar)
             return;
+        toolbar.style.transform = "none";
         toolbar.style.left = e.clientX - dragOffX + "px";
         toolbar.style.top = e.clientY - dragOffY + "px";
+        if (stylePopoverOpen)
+            renderStylePopover();
+    }, { signal });
+    document.addEventListener("mouseup", () => {
+        if (!draggingToolbar)
+            return;
+        draggingToolbar = false;
+        clampToolbar();
+        saveToolbarPos();
+    }, { signal });
+    function clampToolbar() {
+        const rect = toolbar.getBoundingClientRect();
+        const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+        const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+        let left = rect.left;
+        let top = rect.top;
+        left = Math.min(Math.max(8, left), maxLeft);
+        top = Math.min(Math.max(8, top), maxTop);
         toolbar.style.transform = "none";
-    });
-    document.addEventListener("mouseup", () => { draggingToolbar = false; });
+        toolbar.style.left = left + "px";
+        toolbar.style.top = top + "px";
+    }
+    function saveToolbarPos() {
+        try {
+            localStorage.setItem("qa-toolbar-pos", JSON.stringify({ left: toolbar.style.left, top: toolbar.style.top }));
+        }
+        catch { /* ignore */ }
+    }
+    function restoreToolbarPos() {
+        const raw = localStorage.getItem("qa-toolbar-pos");
+        if (raw) {
+            try {
+                const pos = JSON.parse(raw);
+                if (pos.left && pos.top) {
+                    toolbar.style.transform = "none";
+                    toolbar.style.left = pos.left;
+                    toolbar.style.top = pos.top;
+                    return;
+                }
+            }
+            catch { /* ignore */ }
+        }
+        if (toolbarLayout === "horizontal") {
+            toolbar.style.left = "50%";
+            toolbar.style.top = "16px";
+            toolbar.style.transform = "translateX(-50%)";
+        }
+    }
+    // Re-clamp on window resize so the toolbar stays reachable.
+    window.addEventListener("resize", () => requestAnimationFrame(clampToolbar), { signal });
     // ── Init ───────────────────────────────────────────────────────────────────
     canvasMgr.setColor(activeColor);
     canvasMgr.setFillColor(activeFillColor);
     canvasMgr.setStrokeColor(activeStrokeColor);
     canvasMgr.setStrokeStyle(activeStrokeStyle);
-    // Set initial toolbar position based on layout
-    if (toolbarLayout === "horizontal") {
-        toolbar.style.left = "50%";
-        toolbar.style.top = "16px";
-        toolbar.style.transform = "translateX(-50%)";
-    }
-    setTool("rect"); // Start with rect tool selected
+    canvasMgr.setShowPins(showPins);
+    restoreToolbarPos();
+    setTool("rect"); // start ready to draw
     buildToolbar();
     renderPanel();
-    // Notify popup
+    canvasMgr.setAnnotations(store.getAll()); // restore persisted marks
+    requestAnimationFrame(clampToolbar);
     chrome.runtime.sendMessage({ type: "TOOL_READY" }).catch(() => { });
+    // ── Teardown / messaging ─────────────────────────────────────────────────────
+    let tornDown = false;
+    function teardown() {
+        if (tornDown)
+            return;
+        tornDown = true;
+        ac.abort(); // removes all signal-bound document/window listeners
+        inspector.destroy();
+        colorPicker.destroy();
+        measureTool.destroy();
+        typography.destroy();
+        styleEditor.destroy();
+        if (clearTimer)
+            window.clearTimeout(clearTimer);
+        root.remove();
+        styleEl.remove();
+        document.body.style.cursor = "";
+        // Remove our message listener so a deactivated instance stops answering
+        // PING (otherwise the popup would still report "active") and so listeners
+        // don't accumulate across activate/deactivate cycles.
+        chrome.runtime.onMessage.removeListener(messageHandler);
+        window.__qaToolInjected = false; // allow clean re-activation
+    }
+    function messageHandler(message, _sender, sendResponse) {
+        if (message.type === "REMOVE_EXTENSION") {
+            teardown();
+            sendResponse({ removed: true });
+            return true;
+        }
+        if (message.type === "PING") {
+            sendResponse({ active: true });
+            return true;
+        }
+    }
+    chrome.runtime.onMessage.addListener(messageHandler);
 }
 function escapeHtml(str) {
     return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

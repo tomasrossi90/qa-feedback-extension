@@ -76,6 +76,13 @@ export class ColorPicker {
     const mx = e.clientX;
     const my = e.clientY;
 
+    // Over our own UI (toolbar / popover): stand down so the buttons stay usable.
+    if ((e.target as HTMLElement)?.closest?.("#qa-tool-root")) {
+      this.magnifier.style.display = "none";
+      this.cursor.style.display = "none";
+      return;
+    }
+    this.cursor.style.display = "block";
     this.magnifier.style.display = "block";
 
     // Position custom cursor
@@ -160,6 +167,8 @@ export class ColorPicker {
 
   private onClick = (e: MouseEvent) => {
     if (!this.active) return;
+    // Let clicks on our own toolbar / popover pass through untouched.
+    if ((e.target as HTMLElement)?.closest?.("#qa-tool-root")) return;
     e.preventDefault();
     e.stopPropagation();
 

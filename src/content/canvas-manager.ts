@@ -9,8 +9,10 @@ export class CanvasManager {
   private activeFillColor = "#ef444433";
   private activeStrokeColor = "#ef4444";
   private activeStrokeStyle: "solid" | "dashed" | "dotted" = "solid";
+  private showPins = true;
 
-  // Drawing state
+  // Drawing state — all coordinates below are in DOCUMENT space
+  // (clientX + scrollX, clientY + scrollY).
   private isDrawing = false;
   private startX = 0;
   private startY = 0;
@@ -20,20 +22,32 @@ export class CanvasManager {
   private previewX = 0;
   private previewY = 0;
 
-  // Selection and resize
+  // Selection, resize and move
   private selectedAnnotation: Annotation | null = null;
   private resizeHandle: string | null = null;
   private isResizing = false;
+  private isMoving = false;
+  private moveLastX = 0;
+  private moveLastY = 0;
+  private gestureSnapshotted = false;
 
   private onDrawComplete: ((annotation: Partial<Annotation>) => void) | null = null;
   private onAnnotationUpdate: ((annotation: Annotation) => void) | null = null;
+  private onSelectionChange: ((annotation: Annotation | null) => void) | null = null;
+  private onGestureStart: (() => void) | null = null;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, signal?: AbortSignal) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d")!;
     this.resize();
-    window.addEventListener("resize", () => this.resize());
+    window.addEventListener("resize", () => this.resize(), { signal });
+    // Marks are stored in document space, so re-render on scroll to keep
+    // them visually anchored to the page content.
+    window.addEventListener("scroll", () => this.redraw(), { passive: true, signal });
   }
+
+  private get scrollX() { return window.scrollX; }
+  private get scrollY() { return window.scrollY; }
 
   resize() {
     this.canvas.width = window.innerWidth;
@@ -60,6 +74,13 @@ export class CanvasManager {
       measure: "crosshair",
     };
     document.body.style.cursor = cursors[tool] ?? "";
+
+    // Leaving select clears the active selection.
+    if (!isSelect && this.selectedAnnotation) {
+      this.selectedAnnotation = null;
+      this.onSelectionChange?.(null);
+      this.redraw();
+    }
   }
 
   setColor(color: string) {
@@ -78,8 +99,18 @@ export class CanvasManager {
     this.activeStrokeStyle = style;
   }
 
+  setShowPins(show: boolean) {
+    this.showPins = show;
+    this.redraw();
+  }
+
   setAnnotations(annotations: Annotation[]) {
     this.annotations = annotations;
+    // Keep selection pointer valid against the new array.
+    if (this.selectedAnnotation) {
+      this.selectedAnnotation =
+        annotations.find((a) => a.id === this.selectedAnnotation!.id) ?? null;
+    }
     this.redraw();
   }
 
@@ -91,25 +122,46 @@ export class CanvasManager {
     this.onAnnotationUpdate = cb;
   }
 
+  onSelect(cb: (annotation: Annotation | null) => void) {
+    this.onSelectionChange = cb;
+  }
+
+  onGesture(cb: () => void) {
+    this.onGestureStart = cb;
+  }
+
   getSelectedAnnotation(): Annotation | null {
     return this.selectedAnnotation;
   }
 
+  selectById(id: string | null) {
+    this.selectedAnnotation = id ? this.annotations.find((a) => a.id === id) ?? null : null;
+    this.redraw();
+  }
+
   deleteSelected(): boolean {
     if (!this.selectedAnnotation) return false;
-    const id = this.selectedAnnotation.id;
     this.selectedAnnotation = null;
     this.redraw();
     return true;
   }
 
-  handleMouseDown(e: MouseEvent) {
-    const mx = e.clientX;
-    const my = e.clientY;
+  /** Snapshot once per gesture, lazily on the first real movement. */
+  private ensureGestureSnapshot() {
+    if (!this.gestureSnapshotted) {
+      this.onGestureStart?.();
+      this.gestureSnapshotted = true;
+    }
+  }
 
-    // Select mode: check for annotation selection or resize handles
+  handleMouseDown(e: MouseEvent) {
+    const mx = e.clientX + this.scrollX;
+    const my = e.clientY + this.scrollY;
+
+    // Select mode: resize handle → move → selection
     if (this.activeTool === "select") {
-      // Check resize handles first
+      this.gestureSnapshotted = false;
+
       if (this.selectedAnnotation) {
         const handle = this.getResizeHandle(mx, my, this.selectedAnnotation);
         if (handle) {
@@ -121,45 +173,70 @@ export class CanvasManager {
         }
       }
 
-      // Check for annotation selection
       const clicked = this.getAnnotationAtPoint(mx, my);
       if (clicked) {
+        const changed = clicked !== this.selectedAnnotation;
         this.selectedAnnotation = clicked;
-        this.redraw();
-        return;
-      } else {
-        this.selectedAnnotation = null;
+        // Begin a potential move; snapshot deferred until actual drag.
+        this.isMoving = true;
+        this.moveLastX = mx;
+        this.moveLastY = my;
+        if (changed) this.onSelectionChange?.(clicked);
         this.redraw();
         return;
       }
+
+      if (this.selectedAnnotation) {
+        this.selectedAnnotation = null;
+        this.onSelectionChange?.(null);
+      }
+      this.redraw();
+      return;
     }
 
     // Drawing tools
     if (!["rect", "circle", "arrow", "freehand"].includes(this.activeTool)) return;
     this.isDrawing = true;
-    this.startX = e.clientX;
-    this.startY = e.clientY;
+    this.startX = mx;
+    this.startY = my;
     if (this.activeTool === "freehand") {
-      this.freehandPoints = [{ x: e.clientX, y: e.clientY }];
+      this.freehandPoints = [{ x: mx, y: my }];
     }
   }
 
   handleMouseMove(e: MouseEvent) {
-    const mx = e.clientX;
-    const my = e.clientY;
+    const mx = e.clientX + this.scrollX;
+    const my = e.clientY + this.scrollY;
 
-    // Handle resizing
+    // Resizing
     if (this.isResizing && this.selectedAnnotation && this.resizeHandle) {
+      this.ensureGestureSnapshot();
       this.performResize(mx, my);
       this.redraw();
       return;
     }
 
-    // Update cursor for resize handles
-    if (this.activeTool === "select" && this.selectedAnnotation) {
+    // Moving a whole annotation
+    if (this.isMoving && this.selectedAnnotation) {
+      const dx = mx - this.moveLastX;
+      const dy = my - this.moveLastY;
+      if (dx !== 0 || dy !== 0) {
+        this.ensureGestureSnapshot();
+        this.translateAnnotation(this.selectedAnnotation, dx, dy);
+        this.moveLastX = mx;
+        this.moveLastY = my;
+        this.redraw();
+      }
+      return;
+    }
+
+    // Cursor feedback over handles / body in select mode
+    if (this.activeTool === "select" && this.selectedAnnotation && !this.isDrawing) {
       const handle = this.getResizeHandle(mx, my, this.selectedAnnotation);
       if (handle) {
         this.canvas.style.cursor = this.getResizeCursor(handle);
+      } else if (this.isPointInAnnotation(mx, my, this.selectedAnnotation)) {
+        this.canvas.style.cursor = "move";
       } else {
         this.canvas.style.cursor = "default";
       }
@@ -176,21 +253,32 @@ export class CanvasManager {
   }
 
   handleMouseUp(e: MouseEvent) {
-    // Handle resize end
+    // End resize
     if (this.isResizing) {
       this.isResizing = false;
       this.resizeHandle = null;
-      if (this.selectedAnnotation && this.onAnnotationUpdate) {
-        this.onAnnotationUpdate(this.selectedAnnotation);
+      if (this.gestureSnapshotted && this.selectedAnnotation) {
+        this.onAnnotationUpdate?.(this.selectedAnnotation);
       }
+      this.gestureSnapshotted = false;
+      return;
+    }
+
+    // End move
+    if (this.isMoving) {
+      this.isMoving = false;
+      if (this.gestureSnapshotted && this.selectedAnnotation) {
+        this.onAnnotationUpdate?.(this.selectedAnnotation);
+      }
+      this.gestureSnapshotted = false;
       return;
     }
 
     if (!this.isDrawing) return;
     this.isDrawing = false;
 
-    const endX = e.clientX;
-    const endY = e.clientY;
+    const endX = e.clientX + this.scrollX;
+    const endY = e.clientY + this.scrollY;
 
     let partial: Partial<Annotation> | null = null;
 
@@ -257,13 +345,23 @@ export class CanvasManager {
     }
   }
 
+  private translateAnnotation(ann: Annotation, dx: number, dy: number) {
+    if (ann.x !== undefined) ann.x += dx;
+    if (ann.y !== undefined) ann.y += dy;
+    if (ann.x1 !== undefined) ann.x1 += dx;
+    if (ann.y1 !== undefined) ann.y1 += dy;
+    if (ann.x2 !== undefined) ann.x2 += dx;
+    if (ann.y2 !== undefined) ann.y2 += dy;
+    if (ann.points) ann.points = ann.points.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+  }
+
   private drawPreview() {
     const { ctx, startX, startY, previewX, previewY } = this;
     ctx.save();
+    ctx.translate(-this.scrollX, -this.scrollY);
     ctx.strokeStyle = this.activeStrokeColor;
     ctx.lineWidth = 2.5;
 
-    // Set stroke style for preview
     switch (this.activeStrokeStyle) {
       case "dashed":
         ctx.setLineDash([8, 4]);
@@ -272,7 +370,7 @@ export class CanvasManager {
         ctx.setLineDash([2, 4]);
         break;
       default:
-        ctx.setLineDash([6, 4]); // Animated preview dash for solid
+        ctx.setLineDash([6, 4]);
     }
 
     ctx.globalAlpha = 0.85;
@@ -283,13 +381,10 @@ export class CanvasManager {
         const y = Math.min(startY, previewY);
         const w = Math.abs(previewX - startX);
         const h = Math.abs(previewY - startY);
-
-        // Fill preview
         if (this.activeFillColor !== "transparent") {
           ctx.fillStyle = this.activeFillColor;
           ctx.fillRect(x, y, w, h);
         }
-        // Stroke preview
         ctx.strokeRect(x, y, w, h);
         break;
       }
@@ -298,13 +393,10 @@ export class CanvasManager {
         const cy = (startY + previewY) / 2;
         ctx.beginPath();
         ctx.ellipse(cx, cy, Math.abs(previewX - startX) / 2, Math.abs(previewY - startY) / 2, 0, 0, Math.PI * 2);
-
-        // Fill preview
         if (this.activeFillColor !== "transparent") {
           ctx.fillStyle = this.activeFillColor;
           ctx.fill();
         }
-        // Stroke preview
         ctx.stroke();
         break;
       }
@@ -328,11 +420,10 @@ export class CanvasManager {
     ctx.restore();
   }
 
-  private drawAnnotation(ann: Annotation) {
+  private drawAnnotation(ann: Annotation, index: number) {
     const { ctx } = this;
     ctx.save();
 
-    // Use new properties if available, fallback to old color property
     const strokeColor = ann.strokeColor || ann.color;
     const fillColor = ann.fillColor !== undefined ? ann.fillColor : ann.color + "22";
     const strokeStyle = ann.strokeStyle || "solid";
@@ -340,7 +431,6 @@ export class CanvasManager {
     ctx.strokeStyle = strokeColor;
     ctx.lineWidth = 2.5;
 
-    // Set stroke style
     switch (strokeStyle) {
       case "dashed":
         ctx.setLineDash([8, 4]);
@@ -354,17 +444,18 @@ export class CanvasManager {
 
     ctx.globalAlpha = 0.9;
 
+    let pinX = 0;
+    let pinY = 0;
+
     switch (ann.tool) {
       case "rect":
         if (ann.x !== undefined && ann.y !== undefined && ann.width && ann.height) {
-          // Fill
           if (fillColor !== "transparent") {
             ctx.fillStyle = fillColor;
             ctx.fillRect(ann.x, ann.y, ann.width, ann.height);
           }
-          // Stroke
           ctx.strokeRect(ann.x, ann.y, ann.width, ann.height);
-          this.drawLabel(ann, ann.x, ann.y - 6);
+          pinX = ann.x; pinY = ann.y;
         }
         break;
       case "circle":
@@ -373,20 +464,18 @@ export class CanvasManager {
           const cy = ann.y + ann.height / 2;
           ctx.beginPath();
           ctx.ellipse(cx, cy, ann.width / 2, ann.height / 2, 0, 0, Math.PI * 2);
-          // Fill
           if (fillColor !== "transparent") {
             ctx.fillStyle = fillColor;
             ctx.fill();
           }
-          // Stroke
           ctx.stroke();
-          this.drawLabel(ann, ann.x, ann.y - 6);
+          pinX = ann.x; pinY = ann.y;
         }
         break;
       case "arrow":
         if (ann.x1 !== undefined && ann.y1 !== undefined && ann.x2 !== undefined && ann.y2 !== undefined) {
           this.drawArrow(ctx, ann.x1, ann.y1, ann.x2, ann.y2);
-          this.drawLabel(ann, ann.x1, ann.y1 - 6);
+          pinX = ann.x1; pinY = ann.y1;
         }
         break;
       case "freehand":
@@ -397,11 +486,12 @@ export class CanvasManager {
             ctx.lineTo(ann.points[i].x, ann.points[i].y);
           }
           ctx.stroke();
-          this.drawLabel(ann, ann.points[0].x, ann.points[0].y - 6);
+          pinX = ann.points[0].x; pinY = ann.points[0].y;
         }
         break;
     }
 
+    if (this.showPins) this.drawPin(ann, index, pinX, pinY);
     ctx.restore();
   }
 
@@ -412,7 +502,6 @@ export class CanvasManager {
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
     ctx.stroke();
-    // Arrowhead
     ctx.beginPath();
     ctx.moveTo(x2, y2);
     ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
@@ -421,50 +510,44 @@ export class CanvasManager {
     ctx.stroke();
   }
 
-  private drawLabel(ann: Annotation, x: number, y: number) {
-    if (!ann.comment && !ann.type) return;
-    if (!ann.type) return; // No label for draw-only annotations
+  /** Numbered badge that matches the panel order; severity tints the pin. */
+  private drawPin(ann: Annotation, index: number, x: number, y: number) {
     const { ctx } = this;
-    const typeColors: Record<string, string> = { bug: "#ef4444", improvement: "#22c55e", question: "#eab308" };
-    const color = typeColors[ann.type] ?? "#63b3ff";
-    const label = ann.type.charAt(0).toUpperCase() + ann.type.slice(1);
+    const severityColors: Record<string, string> = {
+      critical: "#ef4444", major: "#f97316", minor: "#eab308",
+    };
+    const typeColors: Record<string, string> = {
+      bug: "#ef4444", improvement: "#22c55e", question: "#eab308",
+    };
+    const badgeColor =
+      (ann.severity && severityColors[ann.severity]) ||
+      (ann.type && typeColors[ann.type]) ||
+      ann.strokeColor || ann.color || "#2563eb";
+
+    const r = 10;
+    const cx = x + r;
+    const cy = y - r - 2;
+    const label = String(index + 1);
 
     ctx.save();
-    ctx.font = "bold 10px -apple-system, sans-serif";
-    const textW = ctx.measureText(label).width + 10;
-    ctx.fillStyle = color + "dd";
-    this.roundRect(ctx, x, y - 14, textW, 14, 4);
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fillStyle = badgeColor;
     ctx.fill();
-    ctx.fillStyle = "#fff";
-    ctx.fillText(label, x + 5, y - 3);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 11px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, cx, cy + 0.5);
     ctx.restore();
   }
 
-  private roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.arcTo(x + w, y, x + w, y + r, r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
-    ctx.lineTo(x + r, y + h);
-    ctx.arcTo(x, y + h, x, y + h - r, r);
-    ctx.lineTo(x, y + r);
-    ctx.arcTo(x, y, x + r, y, r);
-    ctx.closePath();
-  }
-
-  highlightAnnotation(id: string | null) {
-    this.redraw();
-    if (!id) return;
-    const ann = this.annotations.find((a) => a.id === id);
-    if (!ann) return;
-    this.selectedAnnotation = ann;
-    this.drawSelectionAndHandles();
-  }
-
   private getAnnotationAtPoint(x: number, y: number): Annotation | null {
-    // Check in reverse order (top annotations first)
     for (let i = this.annotations.length - 1; i >= 0; i--) {
       const ann = this.annotations[i];
       if (this.isPointInAnnotation(x, y, ann)) {
@@ -546,13 +629,11 @@ export class CanvasManager {
       const cx = ann.x + ann.width / 2;
       const cy = ann.y + ann.height / 2;
 
-      // Corner handles
       if (Math.abs(x - x1) < handleSize && Math.abs(y - y1) < handleSize) return "nw";
       if (Math.abs(x - x2) < handleSize && Math.abs(y - y1) < handleSize) return "ne";
       if (Math.abs(x - x1) < handleSize && Math.abs(y - y2) < handleSize) return "sw";
       if (Math.abs(x - x2) < handleSize && Math.abs(y - y2) < handleSize) return "se";
 
-      // Edge handles
       if (Math.abs(x - cx) < handleSize && Math.abs(y - y1) < handleSize) return "n";
       if (Math.abs(x - cx) < handleSize && Math.abs(y - y2) < handleSize) return "s";
       if (Math.abs(x - x1) < handleSize && Math.abs(y - cy) < handleSize) return "w";
@@ -628,7 +709,6 @@ export class CanvasManager {
           break;
       }
 
-      // Prevent negative dimensions
       if (ann.width < 10) {
         ann.width = 10;
         if (this.resizeHandle.includes("w")) ann.x = origX + origW - 10;
@@ -662,7 +742,6 @@ export class CanvasManager {
     const { ctx } = this;
     ctx.save();
 
-    // Draw selection outline
     ctx.strokeStyle = "#63b3ff";
     ctx.lineWidth = 2;
     ctx.setLineDash([4, 4]);
@@ -693,13 +772,11 @@ export class CanvasManager {
     const cx = x + w / 2;
     const cy = y + h / 2;
 
-    // Corners
     this.drawHandle(x1, y1);
     this.drawHandle(x2, y1);
     this.drawHandle(x1, y2);
     this.drawHandle(x2, y2);
 
-    // Edges
     this.drawHandle(cx, y1);
     this.drawHandle(cx, y2);
     this.drawHandle(x1, cy);
@@ -721,11 +798,12 @@ export class CanvasManager {
     const { ctx, canvas } = this;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    for (const ann of this.annotations) {
-      this.drawAnnotation(ann);
-    }
-
-    // Draw selection and handles
+    // Draw everything translated by the current scroll so document-space
+    // marks render at the correct on-screen position.
+    ctx.save();
+    ctx.translate(-this.scrollX, -this.scrollY);
+    this.annotations.forEach((ann, i) => this.drawAnnotation(ann, i));
     this.drawSelectionAndHandles();
+    ctx.restore();
   }
 }

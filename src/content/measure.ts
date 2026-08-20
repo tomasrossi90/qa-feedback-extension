@@ -89,11 +89,11 @@ export class MeasureTool {
 
   private onClick = (e: MouseEvent) => {
     if (!this.active) return;
+    const target = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement;
+    // Let clicks on our own toolbar / popover pass through so tools stay switchable.
+    if (!target || target.closest("#qa-tool-root")) return;
     e.preventDefault();
     e.stopPropagation();
-
-    const target = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement;
-    if (!target || target.closest("#qa-tool-root")) return;
 
     if (this.phase === "pick-first") {
       this.startEl = target;
@@ -107,9 +107,23 @@ export class MeasureTool {
       const endRect = target.getBoundingClientRect();
       if (this.startRect) {
         const result = this.computeDistance(this.startRect, endRect);
-        alert(`Distance: ${result.distance}px\nΔX: ${result.dx}px  ΔY: ${result.dy}px`);
+        // Non-blocking result toast (replaces alert) that lingers briefly.
+        this.tooltip.textContent = `${result.distance}px  ·  Δx ${result.dx}  Δy ${result.dy}`;
+        this.tooltip.style.display = "block";
+        this.tooltip.style.left = e.clientX + 14 + "px";
+        this.tooltip.style.top = e.clientY + 14 + "px";
+        const keep = this.tooltip;
+        window.setTimeout(() => {
+          if (keep.textContent?.startsWith(`${result.distance}px`)) keep.style.display = "none";
+        }, 2200);
       }
-      this.clear();
+      // Reset for the next measurement but keep the result toast visible.
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      this.highlight1.style.display = "none";
+      this.highlight2.style.display = "none";
+      this.startEl = null;
+      this.startRect = null;
+      this.phase = "pick-first";
     }
   };
 
